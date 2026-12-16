@@ -44,6 +44,7 @@ public:
         P_ANISO_MAX_RATIO,  // cap on long axis / short axis, so surface blobs don't become needles
         P_ANISO_MIN_NEIGHBORS, // fewer neighbors than this (splashes, lone drops) -> plain circle
         P_DROPLET_SIZE,     // a lone particle's field peak, as a multiple of threshold (~1.2 = small dot, 3 = big); 0 = off
+        P_INTERIOR_MARGIN,  // particles more than this many cells from air skip smoothing/anisotropy (plain circles); 0 = off
         P_COUNT
     };
 
@@ -210,6 +211,14 @@ public:
     std::vector<int> binStart;              // counting-sort neighbor grid, rebuilt every frame
     std::vector<int> binParticles;
     std::vector<int> binParticlesFill;      // scratch write cursor per bin
+    std::vector<int> binOfParticle;         // scratch: bin of each particle
+
+    // interior skip: deep inside the fluid the field is far above the threshold, so the blob shape there
+    // doesn't show; only particles within interiorMargin cells of an air cell get the neighbor pass.
+    int interiorMargin = 1;                 // cells; 0 = every particle gets the full treatment
+    std::vector<uint8_t> nearAirMask;       // per grid cell: 1 = within interiorMargin cells of an AIR cell
+    std::vector<int> nearAirScratch;
+    void BuildNearAirMask(int margin);
 
     // anisotropic kernels (Yu & Turk steps 1-6): each blob is an ellipse shaped by its neighbors' spread.
     // Flat along the surface, round inside, long along thin streams. Area is kept equal to the circle's.
@@ -219,8 +228,7 @@ public:
     int anisoMinNeighbors = 4;
     bool useAnisoKernels = true;            // set per frame: writePositions reads kernelAxes
     std::vector<float> kernelAxes;          // 4 floats per particle: half-axis 1 (x, y), half-axis 2 (x, y)
-    std::vector<float> sortedPos;           // positions in bin order (cache-friendly neighbor loop)
-    std::vector<float> kernelAcc;           // per sorted slot: smoothing + covariance sums, neighbor count
+    std::vector<float> sortedX, sortedY;    // positions in bin order (contiguous neighbor runs)
     int fieldScaleLoc = -1;
 
     // droplet size: isolated particles (few neighbors) get a heavier blob, so a lone particle's field peak is

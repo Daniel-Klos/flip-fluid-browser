@@ -265,6 +265,9 @@ struct FluidState {
 
             Vector2 pos = {positions[pIdx], positions[pIdx + 1]};
 
+            // fast path, same test ClosestSurfacePoint starts with: phi = 0 (away from solids) means no contact
+            if (samplePhi({clamp(pos.x, cellSpacing, rightWallPos), clamp(pos.y, cellSpacing, floorPos)}) == 0) continue;
+
             Vector2 surface = ClosestSurfacePoint(pos);
 
             if (surface == pos) continue;

@@ -5,6 +5,7 @@ import "./Controls.css";
 const RENDER_MODES = ["Diffusion", "Velocity", "Vorticity", "Temperature", "Pressure"];
 const RENDER_TYPES = ["Smoothed", "Particles"];   // index 0 = smooth shader surface, 1 = plain particle sprites
 const TEMPERATURE_MODE = 3;
+const P_INTERIOR_MARGIN = 33;   // FluidRenderer::P_INTERIOR_MARGIN (static_assert in fluid_rendering.cpp)
 const OBJECTS = ["Drag", "Attract", "Repel", "Spawn Particles", "Delete Particles", "Draw", "Erase", "Zoom / drag"];
 
 // Ids must match FluidRenderer::RenderParam in fluid_rendering.hpp (same order).
@@ -158,6 +159,9 @@ export default function Controls({ sim }: { sim: SimModule | null }) {
   const [mode, setMode] = useState(0);
   const [renderType, setRenderType] = useState(0);
   const [object, setObject] = useState(0);
+  const [timing, setTiming] = useState(false);
+  const [gpuTiming, setGpuTiming] = useState(false);
+  const [interiorMargin, setInteriorMargin] = useState(4);
 
   const norm_g = 9.8 / 5500.0
 
@@ -173,6 +177,7 @@ export default function Controls({ sim }: { sim: SimModule | null }) {
     setBrush(sim._getBrushSize());
     setForce(sim._getForceStrength());
     setRenderType(sim._getSmoothRendering() ? 0 : 1);
+    setInteriorMargin(sim._getRenderParam(P_INTERIOR_MARGIN));
     /*const next: Record<number, number> = {};
     for (let id = 0; id < P_COUNT; id++) next[id] = sim._getRenderParam(id);
     setParams(next);*/
@@ -186,6 +191,8 @@ export default function Controls({ sim }: { sim: SimModule | null }) {
       setFire(!!sim._getFireActive());
       setMode(sim._getRenderMode());
       setObject(sim._getActiveObject());
+      setTiming(!!sim._getTimingOverlay());
+      setGpuTiming(!!sim._getGpuTiming());
     }, 100);
     return () => clearInterval(id);
   }, [sim]);
@@ -267,6 +274,21 @@ export default function Controls({ sim }: { sim: SimModule | null }) {
           onChange={(v) => { setGravX(v); sim?._setGravityX(v / norm_g); }} />
         <SliderRow label="Gravity Y" min={-40} max={40} step={0.1} value={gravY} disabled={disabled}
           onChange={(v) => { setGravY(v); sim?._setGravityY(v / norm_g); }} />
+      </Section>
+
+      <Section title="Performance">
+        <div className="btn-row">
+          <button className="btn" disabled={disabled}
+            onClick={(e) => { const n = !timing; setTiming(n); sim?._setTimingOverlay(n ? 1 : 0); blur(e); }}>
+            {timing ? "Hide timing" : "Show timing"}
+          </button>
+          <button className="btn" disabled={disabled}
+            onClick={(e) => { const n = !gpuTiming; setGpuTiming(n); sim?._setGpuTiming(n ? 1 : 0); blur(e); }}>
+            {gpuTiming ? "GPU timing: on" : "GPU timing: off"}
+          </button>
+        </div>
+        <SliderRow label="Interior Skip (cells, 0 = off)" min={0} max={12} step={1} value={interiorMargin} disabled={disabled}
+          onChange={(v) => { setInteriorMargin(v); sim?._setRenderParam(P_INTERIOR_MARGIN, v); }} />
       </Section>
 
       {/*

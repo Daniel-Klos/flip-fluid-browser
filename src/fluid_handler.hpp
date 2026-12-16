@@ -297,13 +297,16 @@ public:
 
     void calcVorticityConfinement(bool red, int32_t startColumn, int32_t endColumn) {
         for (int32_t i = startColumn; i < endColumn; ++i) {
-            for (int32_t j = 1; j < fas.numY - 1; ++j) {
-                if (red) {
-                    if ((i + j) % 2 != 0) continue; 
-                }
-                else {
-                    if ((i + j) % 2 == 0) continue; 
-                }
+            // red: (i + j) even, black: odd
+            for (int32_t j = 1 + ((i + red) & 1); j < fas.numY - 1; j += 2) {
+                // A non-fluid cell with any non-fluid neighbor has curl exactly 0 (fas.curl falls back to the
+                // neighbors' curl2, which are all 0 because this cell is their non-fluid neighbor), and a zero
+                // curl adds nothing below. Skipping those cells (most of the air) changes no result.
+                const int32_t idx = i * fas.n + j;
+                if (fas.cellType[idx] != fas.FLUID &&
+                    (fas.cellType[idx - fas.n] != fas.FLUID || fas.cellType[idx + fas.n] != fas.FLUID ||
+                     fas.cellType[idx - 1] != fas.FLUID     || fas.cellType[idx + 1] != fas.FLUID)) continue;
+
                 float dx = abs(fas.curl(i, j + 1)) - abs(fas.curl(i, j - 1));
                 float dy = abs(fas.curl(i + 1, j)) - abs(fas.curl(i - 1, j));
 

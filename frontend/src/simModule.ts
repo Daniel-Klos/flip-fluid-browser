@@ -32,6 +32,10 @@ export type SimModule = {
   _getSmoothRendering(): number;
   _setRenderParam(id: number, v: number): void;
   _getRenderParam(id: number): number;
+  _setTimingOverlay(on: number): void;
+  _getTimingOverlay(): number;
+  _setGpuTiming(on: number): void;
+  _getGpuTiming(): number;
 };
 
 declare global {

@@ -1,4 +1,5 @@
 #include "fluid_rendering.hpp"
+#include "frame_timer.hpp"
 #include <stdexcept>
 #include <cstring>
 #include <rlgl.h>
@@ -131,6 +132,7 @@ FluidRenderer::FluidRenderer(FluidState &fas): fluid_attributes(fas)
     params[P_ANISO_MAX_RATIO] = anisoMaxRatio;
     params[P_ANISO_MIN_NEIGHBORS] = (float)anisoMinNeighbors;
     params[P_DROPLET_SIZE]    = dropletSize;
+    params[P_INTERIOR_MARGIN] = (float)interiorMargin;
     for (int k = 0; k < 3; ++k) {
         params[P_BASE_R + k] = baseColor[k];
         params[P_FOAM_R + k] = foamColor[k];
@@ -630,6 +632,70 @@ void FluidRenderer::BlurField() {
 
 
 
+namespace {
+// Neighbor sums of one particle (see UpdateBlobKernels). The particle itself is included: weight 1, zero offset.
+struct NeighborSums {
+    float s0, s1, s2;                   // smoothing: W, sum w dx, sum w dy
+    float a0, a1, a2, a3, a4, a5;       // covariance: W, sum w dx, sum w dy, sum w dx^2, sum w dx dy, sum w dy^2
+    float count;                        // neighbors within the covariance radius, the particle itself included
+};
+
+// Sums over the particles in the index ranges [rB[r], rE[r]) of X/Y, which hold all candidates within the
+// larger radius. Particles outside a radius get weight 0. Kernel w = 1 - (d/h)^3.
+inline NeighborSums GatherNeighbors(const float *X, const float *Y, const int *rB, const int *rE, int nr,
+                                    float xi, float yi, float invHs, float invHa, float hs2, float ha2) {
+    NeighborSums n = {};
+    for (int r = 0; r < nr; ++r) {
+        for (int j = rB[r]; j < rE[r]; ++j) {
+            const float dx = X[j] - xi, dy = Y[j] - yi, d2 = dx * dx + dy * dy;
+            const float d = std::sqrt(d2);
+            const float qs = d * invHs, qa = d * invHa;
+            const float ws = d2 < hs2 ? 1.f - qs * qs * qs : 0.f;
+            const float in = d2 < ha2 ? 1.f : 0.f;
+            const float wa = in * (1.f - qa * qa * qa);
+            n.s0 += ws; n.s1 += ws * dx; n.s2 += ws * dy;
+            n.a0 += wa; n.a1 += wa * dx; n.a2 += wa * dy;
+            n.a3 += wa * dx * dx; n.a4 += wa * dx * dy; n.a5 += wa * dy * dy;
+            n.count += in;
+        }
+    }
+    return n;
+}
+}   // namespace
+
+// Marks every grid cell within `margin` cells (square neighborhood) of an AIR cell. Solid cells don't count
+// as air: fluid against a wall has no visible surface there. Two separable passes of a running window count.
+void FluidRenderer::BuildNearAirMask(int margin) {
+    const int nx = fluid_attributes.numX, ny = fluid_attributes.numY;
+    const std::vector<uint8_t> &type = fluid_attributes.cellType;
+    nearAirMask.assign((size_t)nx * ny, 0);
+    nearAirScratch.assign((size_t)nx * ny, 0);
+
+    // pass 1, along y (cells of one column are contiguous: idx = x * ny + y): air within +-margin rows
+    for (int x = 0; x < nx; ++x) {
+        const int base = x * ny;
+        int count = 0;
+        for (int y = 0; y < std::min(margin, ny); ++y) count += type[base + y] == fluid_attributes.AIR;
+        for (int y = 0; y < ny; ++y) {
+            const int add = y + margin, drop = y - margin - 1;
+            if (add < ny)   count += type[base + add] == fluid_attributes.AIR;
+            if (drop >= 0)  count -= type[base + drop] == fluid_attributes.AIR;
+            nearAirScratch[base + y] = count > 0;
+        }
+    }
+    // pass 2, along x: any column within +-margin that has air near this row
+    for (int y = 0; y < ny; ++y) {
+        int count = 0;
+        for (int x = 0; x < std::min(margin, nx); ++x) count += nearAirScratch[x * ny + y];
+        for (int x = 0; x < nx; ++x) {
+            const int add = x + margin, drop = x - margin - 1;
+            if (add < nx)   count += nearAirScratch[add * ny + y];
+            if (drop >= 0)  count -= nearAirScratch[drop * ny + y];
+            nearAirMask[x * ny + y] = count > 0;
+        }
+    }
+}
+
 // Blob kernels from Yu & Turk, "Reconstructing Surfaces of Particle-Based Fluids Using Anisotropic Kernels".
 // One neighbor pass computes both:
 //  * position smoothing:  mean_i = sum_j w_ij x_j / sum_j w_ij,  w = 1 - (d/h)^3,  x_i' = lerp(x_i, mean_i, lambda)
@@ -638,6 +704,10 @@ void FluidRenderer::BlurField() {
 //    the neighbors spread along; the blob becomes an ellipse with those axes. At the surface the neighbors spread
 //    along it but not across, so the blob flattens into the surface and neighboring blobs merge into a smooth line.
 // Only the drawn blobs change; the simulation and renderPositions are untouched.
+//
+// Neighbor search: bins are columns of width h split into rows of h / kRowsPerH, stored column by column, so
+// the rows within h of a particle in one column are ONE contiguous run of the sorted arrays: 3 runs per
+// particle. Each particle gathers its own sums (no writes to its neighbors).
 void FluidRenderer::UpdateBlobKernels() {
     const int N = fluid_attributes.num_particles;
     const std::vector<float> &P = fluid_attributes.renderPositions;
@@ -652,86 +722,40 @@ void FluidRenderer::UpdateBlobKernels() {
     const float invHs = 1.f / hs, invHa = 1.f / ha;
     const float hs2 = hs * hs, ha2 = ha * ha;
 
-    // bins must hold every neighbor of either radius inside the 3x3 around a particle
+    // bins must reach every neighbor of either radius that is in use
+    constexpr int kRowsPerH = 2;
     const float h = std::max(doSmooth ? hs : 0.f, doAniso ? ha : 0.f);
     const float invH = 1.f / h;
-    const float h2 = h * h;
+    const float invRowH = kRowsPerH / h;
     const int bx = std::max(1, (int)std::ceil(fluid_attributes.frame_context.WIDTH * invH) + 1);
-    const int by = std::max(1, (int)std::ceil(fluid_attributes.frame_context.HEIGHT * invH) + 1);
+    const int by = std::max(1, (int)std::ceil(fluid_attributes.frame_context.HEIGHT * invRowH) + 1);
 
     auto binX = [&](float x) { return std::min(std::max((int)(x * invH), 0), bx - 1); };
-    auto binY = [&](float y) { return std::min(std::max((int)(y * invH), 0), by - 1); };
+    auto binY = [&](float y) { return std::min(std::max((int)(y * invRowH), 0), by - 1); };
 
-    // counting sort of particles into bins of size h, so every neighbor within h is in the 3x3 bins around
+    // counting sort of the particles into the bins
     binStart.assign(bx * by + 1, 0);
     binParticles.resize(N);
-    for (int i = 0; i < N; ++i) binStart[binX(P[2 * i]) * by + binY(P[2 * i + 1]) + 1]++;
+    binOfParticle.resize(N);
+    for (int i = 0; i < N; ++i) {
+        const int b = binX(P[2 * i]) * by + binY(P[2 * i + 1]);
+        binOfParticle[i] = b;
+        binStart[b + 1]++;
+    }
     for (int b = 0; b < bx * by; ++b) binStart[b + 1] += binStart[b];
     std::vector<int> &fill = binParticlesFill;
     fill.assign(binStart.begin(), binStart.end() - 1);
-    for (int i = 0; i < N; ++i) binParticles[fill[binX(P[2 * i]) * by + binY(P[2 * i + 1])]++] = i;
+    for (int i = 0; i < N; ++i) binParticles[fill[binOfParticle[i]]++] = i;
 
-    // Positions copied into bin order, so the neighbor loop reads memory sequentially instead of jumping
-    // around the particle array. Everything below is indexed by sorted slot k; results go back via binParticles.
-    sortedPos.resize(2 * N);
+    // positions in bin order, so each particle's candidate runs are contiguous in memory
+    sortedX.resize(N);
+    sortedY.resize(N);
     for (int k = 0; k < N; ++k) {
         const int i = binParticles[k];
-        sortedPos[2 * k] = P[2 * i];
-        sortedPos[2 * k + 1] = P[2 * i + 1];
+        sortedX[k] = P[2 * i];
+        sortedY[k] = P[2 * i + 1];
     }
-
-    // per-slot accumulators: smoothing (W, X, Y), covariance (W, X, Y, XX, XY, YY), neighbor count.
-    // Every particle starts with its own contribution: weight 1 at offset 0.
-    constexpr int A = 10;
-    kernelAcc.assign((size_t)A * N, 0.f);
-    for (int k = 0; k < N; ++k) { kernelAcc[A * k + 0] = 1.f; kernelAcc[A * k + 3] = 1.f; }
-
-    // Each pair is visited ONCE (half of the 3x3 bin neighborhood) and added to both particles:
-    // the weight is the same for both, first moments flip sign, second moments are identical.
-    auto pair = [&](int k1, int k2) {
-        const float dx = sortedPos[2 * k2] - sortedPos[2 * k1];
-        const float dy = sortedPos[2 * k2 + 1] - sortedPos[2 * k1 + 1];
-        const float d2 = dx * dx + dy * dy;
-        if (d2 >= h2) return;
-        const float d = std::sqrt(d2);
-        float *a1 = &kernelAcc[A * k1], *a2 = &kernelAcc[A * k2];
-
-        if (doSmooth && d2 < hs2) {
-            const float q = d * invHs;
-            const float w = 1.f - q * q * q;
-            a1[0] += w; a1[1] += w * dx; a1[2] += w * dy;
-            a2[0] += w; a2[1] -= w * dx; a2[2] -= w * dy;
-        }
-        if (doAniso && d2 < ha2) {
-            const float q = d * invHa;
-            const float w = 1.f - q * q * q;
-            const float wxx = w * dx * dx, wxy = w * dx * dy, wyy = w * dy * dy;
-            a1[3] += w; a1[4] += w * dx; a1[5] += w * dy; a1[6] += wxx; a1[7] += wxy; a1[8] += wyy; a1[9] += 1.f;
-            a2[3] += w; a2[4] -= w * dx; a2[5] -= w * dy; a2[6] += wxx; a2[7] += wxy; a2[8] += wyy; a2[9] += 1.f;
-        }
-    };
-
-    for (int x = 0; x < bx; ++x) {
-        for (int y = 0; y < by; ++y) {
-            const int b = x * by + y;
-            const int bBeg = binStart[b], bEnd = binStart[b + 1];
-            if (bBeg == bEnd) continue;
-
-            // pairs inside this bin
-            for (int k1 = bBeg; k1 < bEnd; ++k1)
-                for (int k2 = k1 + 1; k2 < bEnd; ++k2) pair(k1, k2);
-
-            // pairs with the 4 "forward" neighbor bins; the other 4 directions are covered from the other side
-            const int nbr[4][2] = {{0, 1}, {1, -1}, {1, 0}, {1, 1}};
-            for (const auto &o : nbr) {
-                const int nx = x + o[0], ny = y + o[1];
-                if (nx >= bx || ny < 0 || ny >= by) continue;
-                const int nb = nx * by + ny;
-                for (int k1 = bBeg; k1 < bEnd; ++k1)
-                    for (int k2 = binStart[nb]; k2 < binStart[nb + 1]; ++k2) pair(k1, k2);
-            }
-        }
-    }
+    const float *X = sortedX.data(), *Y = sortedY.data();
 
     const float lambda = std::min(std::max(smoothLambda, 0.f), 1.f);
     const float maxRatio = std::max(anisoMaxRatio, 1.f);
@@ -754,69 +778,114 @@ void FluidRenderer::UpdateBlobKernels() {
         wLone = std::min(std::max(dropletSize * params[P_THRESHOLD] / std::max(peak, 1e-4f), 0.05f), kMaxBlobWeight);
     }
 
-    for (int k = 0; k < N; ++k) {
-        const int i = binParticles[k];
-        const float xi = sortedPos[2 * k], yi = sortedPos[2 * k + 1];
-        const float *a = &kernelAcc[A * k];
+    // interior skip (see interiorMargin). +1 cell: the cell types come from the sim step, the drawn positions
+    // may be up to a step behind.
+    const bool skipInterior = interiorMargin > 0;
+    if (skipInterior) BuildNearAirMask(interiorMargin + 1);
+    const int gnx = fluid_attributes.numX, gny = fluid_attributes.numY;
+    const float invSpacing = fluid_attributes.invSpacing;
+    int numFull = 0;
 
-        if (doDroplet) {
-            const float W = doAniso ? a[3] : a[0];
-            float t = std::min(std::max((W - 1.f) / (wFull - 1.f), 0.f), 1.f);
-            t = t * t * (3.f - 2.f * t);
-            blobWeights[i] = wLone + (1.f - wLone) * t;
-        } else {
-            blobWeights[i] = 1.f;
-        }
+    for (int cx = 0; cx < bx; ++cx) {
+        for (int cy = 0; cy < by; ++cy) {
+            const int b = cx * by + cy;
+            const int bBeg = binStart[b], bEnd = binStart[b + 1];
+            if (bBeg == bEnd) continue;
 
-        // ---- position smoothing (a[0] >= 1: the particle itself) ----
-        if (doSmooth) {
-            smoothedPositions[2 * i]     = xi + lambda * (a[1] / a[0]);
-            smoothedPositions[2 * i + 1] = yi + lambda * (a[2] / a[0]);
-        } else {
-            smoothedPositions[2 * i]     = xi;
-            smoothedPositions[2 * i + 1] = yi;
-        }
+            // the candidate runs: rows cy +- kRowsPerH in columns cx - 1 .. cx + 1
+            int rB[3], rE[3], nr = 0;
+            const int y0 = std::max(cy - kRowsPerH, 0), y1 = std::min(cy + kRowsPerH, by - 1);
+            for (int c = std::max(cx - 1, 0); c <= std::min(cx + 1, bx - 1); ++c) {
+                rB[nr] = binStart[c * by + y0];
+                rE[nr] = binStart[c * by + y1 + 1];
+                ++nr;
+            }
 
-        if (!doAniso) continue;
+            for (int k = bBeg; k < bEnd; ++k) {
+                const int i = binParticles[k];
+                const float xi = X[k], yi = Y[k];
 
-        // ---- anisotropic kernel ----
-        float ratio = 1.f;                 // long axis / short axis of the ellipse
-        float e1x = 1.f, e1y = 0.f;        // long-axis direction
-        if ((int)a[9] >= anisoMinNeighbors) {
-            // covariance about the weighted mean: C = E[d d^T] - E[d] E[d]^T
-            const float invW = 1.f / a[3];
-            const float mx = a[4] * invW, my = a[5] * invW;
-            const float cxx = a[6] * invW - mx * mx;
-            const float cxy = a[7] * invW - mx * my;
-            const float cyy = a[8] * invW - my * my;
+                if (skipInterior) {
+                    const int gx = std::min(std::max((int)(xi * invSpacing), 0), gnx - 1);
+                    const int gy = std::min(std::max((int)(yi * invSpacing), 0), gny - 1);
+                    if (!nearAirMask[gx * gny + gy]) {
+                        // interior: as if fully surrounded (droplet weight 1), unsmoothed, round
+                        blobWeights[i] = 1.f;
+                        smoothedPositions[2 * i]     = xi;
+                        smoothedPositions[2 * i + 1] = yi;
+                        if (doAniso) {
+                            kernelAxes[4 * i]     = R;   kernelAxes[4 * i + 1] = 0.f;
+                            kernelAxes[4 * i + 2] = 0.f; kernelAxes[4 * i + 3] = R;
+                        }
+                        continue;
+                    }
+                }
+                ++numFull;
 
-            // closed-form eigen decomposition of the symmetric 2x2 matrix
-            const float half = 0.5f * (cxx + cyy);
-            const float disc = std::sqrt(0.25f * (cxx - cyy) * (cxx - cyy) + cxy * cxy);
-            const float l1 = half + disc;                    // larger variance: along the spread
-            const float l2 = std::max(half - disc, 0.f);     // smaller variance: across it
-            if (l1 > 1e-12f) {
-                // eigenvector of l1 without trig: (C - l1 I) (l1 - cyy, cxy) = 0
-                float vx = l1 - cyy, vy = cxy;
-                const float len2 = vx * vx + vy * vy;
-                if (len2 > 1e-24f) {
-                    const float inv = 1.f / std::sqrt(len2);
-                    e1x = vx * inv; e1y = vy * inv;
-                }   // else: (nearly) isotropic and axis-aligned; keep (1, 0)
-                // axis lengths follow the standard deviations; capped so blobs don't become needles
-                const float sd1 = std::sqrt(l1);
-                const float sd2 = std::max(std::sqrt(l2), sd1 / maxRatio);
-                ratio = fullStrength ? sd1 / sd2 : std::pow(sd1 / sd2, anisoStrength);
+                const NeighborSums a = GatherNeighbors(X, Y, rB, rE, nr, xi, yi, invHs, invHa, hs2, ha2);
+
+                if (doDroplet) {
+                    const float W = doAniso ? a.a0 : a.s0;
+                    float t = std::min(std::max((W - 1.f) / (wFull - 1.f), 0.f), 1.f);
+                    t = t * t * (3.f - 2.f * t);
+                    blobWeights[i] = wLone + (1.f - wLone) * t;
+                } else {
+                    blobWeights[i] = 1.f;
+                }
+
+                // ---- position smoothing (s0 >= 1: the particle itself) ----
+                if (doSmooth) {
+                    smoothedPositions[2 * i]     = xi + lambda * (a.s1 / a.s0);
+                    smoothedPositions[2 * i + 1] = yi + lambda * (a.s2 / a.s0);
+                } else {
+                    smoothedPositions[2 * i]     = xi;
+                    smoothedPositions[2 * i + 1] = yi;
+                }
+
+                if (!doAniso) continue;
+
+                // ---- anisotropic kernel ----
+                float ratio = 1.f;                 // long axis / short axis of the ellipse
+                float e1x = 1.f, e1y = 0.f;        // long-axis direction
+                const int neighbors = (int)(a.count - 1.f + 0.5f);   // not counting the particle itself
+                if (neighbors >= anisoMinNeighbors) {
+                    // covariance about the weighted mean: C = E[d d^T] - E[d] E[d]^T
+                    const float invW = 1.f / a.a0;
+                    const float mx = a.a1 * invW, my = a.a2 * invW;
+                    const float cxx = a.a3 * invW - mx * mx;
+                    const float cxy = a.a4 * invW - mx * my;
+                    const float cyy = a.a5 * invW - my * my;
+
+                    // closed-form eigen decomposition of the symmetric 2x2 matrix
+                    const float half = 0.5f * (cxx + cyy);
+                    const float disc = std::sqrt(0.25f * (cxx - cyy) * (cxx - cyy) + cxy * cxy);
+                    const float l1 = half + disc;                    // larger variance: along the spread
+                    const float l2 = std::max(half - disc, 0.f);     // smaller variance: across it
+                    if (l1 > 1e-12f) {
+                        // eigenvector of l1 without trig: (C - l1 I) (l1 - cyy, cxy) = 0
+                        float vx = l1 - cyy, vy = cxy;
+                        const float len2 = vx * vx + vy * vy;
+                        if (len2 > 1e-24f) {
+                            const float inv = 1.f / std::sqrt(len2);
+                            e1x = vx * inv; e1y = vy * inv;
+                        }   // else: (nearly) isotropic and axis-aligned; keep (1, 0)
+                        // axis lengths follow the standard deviations; capped so blobs don't become needles
+                        const float sd1 = std::sqrt(l1);
+                        const float sd2 = std::max(std::sqrt(l2), sd1 / maxRatio);
+                        ratio = fullStrength ? sd1 / sd2 : std::pow(sd1 / sd2, anisoStrength);
+                    }
+                }
+                // same area as the circle: a1 * a2 = R^2
+                const float s = std::sqrt(ratio);
+                const float a1 = R * s, a2 = R / s;
+                kernelAxes[4 * i]     =  a1 * e1x;
+                kernelAxes[4 * i + 1] =  a1 * e1y;
+                kernelAxes[4 * i + 2] = -a2 * e1y;   // perpendicular to e1, rotated +90 degrees
+                kernelAxes[4 * i + 3] =  a2 * e1x;
             }
         }
-        // same area as the circle: a1 * a2 = R^2
-        const float s = std::sqrt(ratio);
-        const float a1 = R * s, a2 = R / s;
-        kernelAxes[4 * i]     =  a1 * e1x;
-        kernelAxes[4 * i + 1] =  a1 * e1y;
-        kernelAxes[4 * i + 2] = -a2 * e1y;   // perpendicular to e1, rotated +90 degrees
-        kernelAxes[4 * i + 3] =  a2 * e1x;
     }
+    g_frameTimer.fullParticleFraction = (double)numFull / N;
 }
 
 
@@ -825,20 +894,36 @@ void FluidRenderer::render_fluid() {
     float alpha = CalculateInterpolation();
     InterpolatePositions(alpha);
 
+    FrameTimer &timer = g_frameTimer;
+
     useSmoothedPositions = smoothRendering && smoothLambda > 0.f;
     useAnisoKernels      = smoothRendering && anisoStrength > 0.f;
-    if (useSmoothedPositions || useAnisoKernels) UpdateBlobKernels();
-    else blobWeights.assign(fluid_attributes.num_particles, 1.f);   // droplet size needs the neighbor pass
+    {
+        FrameTimer::Scope t(timer, FrameTimer::NEIGHBORS);
+        if (useSmoothedPositions || useAnisoKernels) UpdateBlobKernels();
+        else blobWeights.assign(fluid_attributes.num_particles, 1.f);   // droplet size needs the neighbor pass
+    }
 
-    UpdateParticlePositionsMulti(0, fluid_attributes.num_particles);
-    UpdateParticleColorsMulti(0, fluid_attributes.num_particles);
+    {
+        FrameTimer::Scope t(timer, FrameTimer::VERTS);
+        UpdateParticlePositionsMulti(0, fluid_attributes.num_particles);
+        UpdateParticleColorsMulti(0, fluid_attributes.num_particles);
+    }
 
-    // update mesh buffers
-    particleMesh.UpdatePositionMeshBuffers(particleVertices);
-    particleMesh.UpdateColorMeshBuffers(particleColors);
+    {
+        FrameTimer::Scope t(timer, FrameTimer::UPLOAD);
+        particleMesh.UpdatePositionMeshBuffers(particleVertices);
+        particleMesh.UpdateColorMeshBuffers(particleColors);
+    }
 
-    if (smoothRendering) DrawFluidSmooth();
-    else                 DrawParticles();
+    // GPU timing: drain earlier work first (untimed), so the timed sync below waits only for the fluid draw
+    if (timer.gpuTiming) FrameTimer::GpuSync();
+    {
+        FrameTimer::Scope t(timer, FrameTimer::FLUID_DRAW);
+        if (smoothRendering) DrawFluidSmooth();
+        else                 DrawParticles();
+        if (timer.gpuTiming) FrameTimer::GpuSync();
+    }
 
     std::copy(begin(fluid_attributes.positions), end(fluid_attributes.positions), begin(fluid_attributes.renderPositions));
     //std::fill(begin(fluid_attributes.debug), end(fluid_attributes.debug), false);
@@ -996,9 +1081,15 @@ void FluidRenderer::setParam(int id, float v) {
             dropletSize = std::min(std::max(v, 0.f), 10.f);
             params[id] = dropletSize;
             break;
+        case P_INTERIOR_MARGIN:
+            interiorMargin = (int)std::lround(std::min(std::max(v, 0.f), 20.f));
+            params[id] = (float)interiorMargin;
+            break;
         default: break;
     }
 }
+
+static_assert(FluidRenderer::P_INTERIOR_MARGIN == 33, "update P_INTERIOR_MARGIN in Controls.tsx");
 
 float FluidRenderer::getParam(int id) const {
     if (id < 0 || id >= P_COUNT) return 0.f;

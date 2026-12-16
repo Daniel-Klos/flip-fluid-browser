@@ -6,6 +6,7 @@
 #include "fluid_handler.hpp"
 #include "obstacle_handler.hpp"
 #include "scene_renderer.hpp"
+#include "frame_timer.hpp"
 
 #include <rlgl.h>
 
@@ -99,7 +100,12 @@ struct SceneHandler {
     }
 
     bool simulate(double time, void* userData) { 
+        const double frameStart = FrameTimer::Now();
         fluid_attributes.frame_context.trueDT = GetFrameTime();
+
+        // timing overlay hotkeys
+        if (IsKeyPressed(KEY_T)) g_frameTimer.overlay = !g_frameTimer.overlay;
+        if (IsKeyPressed(KEY_G)) g_frameTimer.gpuTiming = !g_frameTimer.gpuTiming;
 
         Vector2 mouse_position = GetMousePosition();
 
@@ -114,7 +120,10 @@ struct SceneHandler {
             
         if (!fluid_attributes.stop || fluid_attributes.step) { 
             std::copy(begin(fluid_attributes.positions), end(fluid_attributes.positions), begin(fluid_attributes.renderPositions));
-            fluid_handler.UpdateEnvironment();
+            {
+                FrameTimer::Scope t(g_frameTimer, FrameTimer::SIM);
+                fluid_handler.UpdateEnvironment();
+            }
             fluid_attributes.step = false;
         }
 
@@ -147,7 +156,14 @@ struct SceneHandler {
             DrawText(fps_str.c_str(), fpsX, fpsY, fontSize, RED);
         }
 
+        if (g_frameTimer.overlay) {
+            g_frameTimer.Draw(fpsX, fpsY + (int)(1.4f * fontSize), std::max(10, (int)(0.5f * fontSize)));
+        }
+
         EndDrawing();
+
+        g_frameTimer.Add(FrameTimer::FRAME, FrameTimer::Now() - frameStart);
+        g_frameTimer.EndFrame(1000.0 * fluid_attributes.frame_context.trueDT);
 
         fluid_attributes.frame_context.prev_screen_mouse_pos = fluid_attributes.frame_context.screen_mouse_pos;
         fluid_attributes.frame_context.prev_world_mouse_pos = fluid_attributes.frame_context.world_mouse_pos;

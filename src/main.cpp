@@ -165,6 +165,15 @@ extern "C" {
     float getRenderParam(int id) {
         return g_scene_handler->fluid_handler.fluid_renderer.getParam(id);
     }
+    // Timing overlay (also T key) and GPU timing of the fluid draw (also G key; stalls the GPU while on)
+    EMSCRIPTEN_KEEPALIVE
+    void setTimingOverlay(int on) { g_frameTimer.overlay = on != 0; }
+    EMSCRIPTEN_KEEPALIVE
+    int getTimingOverlay() { return g_frameTimer.overlay ? 1 : 0; }
+    EMSCRIPTEN_KEEPALIVE
+    void setGpuTiming(int on) { g_frameTimer.gpuTiming = on != 0; }
+    EMSCRIPTEN_KEEPALIVE
+    int getGpuTiming() { return g_frameTimer.gpuTiming ? 1 : 0; }
 }
 
 int main() 

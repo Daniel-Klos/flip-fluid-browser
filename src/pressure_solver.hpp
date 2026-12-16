@@ -152,6 +152,16 @@ struct PressureSolver {
         std::vector<float> invDiag;     // 1 / diag, or 0 for inactive cells
         std::vector<float> x, b, r;     // solution/correction, right-hand side, residual
 
+        // The cells that can be non-zero on this level: on level 0 the active cells, on coarser levels the
+        // aggregates of the finer level's cells. Stored per column as a row range (inclusive), plus the
+        // range of non-empty columns. Every loop of the solve runs over these ranges only; everything
+        // outside them is zero, so the result is unchanged.
+        int i0 = 1, i1 = 0;                         // non-empty columns; empty level by default
+        std::vector<int> colJ0, colJ1;              // per column; colJ0 > colJ1 = empty column
+        bool empty() const { return i0 > i1; }
+        int lo() const { return i0 * ny; }          // contiguous index range covering those columns
+        int hi() const { return (i1 + 1) * ny; }
+
         void allocate(int nx_, int ny_) {
             nx = nx_;
             ny = ny_;
@@ -159,6 +169,8 @@ struct PressureSolver {
             for (std::vector<float> *v : {&wR, &wB, &dirichlet, &diag, &invDiag, &x, &b, &r}) {
                 v->assign(sz, 0.f);
             }
+            colJ0.assign(nx, 1);
+            colJ1.assign(nx, 0);
         }
     };
 
@@ -260,6 +272,46 @@ struct PressureSolver {
         for (size_t l = 0; l + 1 < levels.size(); ++l) {
             BuildCoarseLevel(levels[l], levels[l + 1]);
         }
+        ComputeBoxes();
+    }
+
+    // Level 0: per column, the rows from the first to the last active cell. Coarser levels: the aggregates
+    // of the finer ranges, which hold every coarse cell that is active or can get a non-zero right-hand
+    // side (even an inactive one: an aggregate of fine cells with no coupling across its border).
+    void ComputeBoxes() {
+        Level &F = levels[0];
+        F.i0 = 1 << 30; F.i1 = -1;
+        for (int i = 1; i < F.nx - 1; ++i) {
+            int a = 1 << 30, e = -1;
+            const float *d = &F.diag[i * F.ny];
+            for (int j = 1; j < F.ny - 1; ++j) {
+                if (d[j] == 0.f) continue;
+                a = std::min(a, j); e = j;
+            }
+            if (e < 0) { F.colJ0[i] = 1; F.colJ1[i] = 0; continue; }
+            F.colJ0[i] = a; F.colJ1[i] = e;
+            F.i0 = std::min(F.i0, i); F.i1 = i;
+        }
+        if (F.i1 < 0) { F.i0 = 1; F.i1 = 0; }
+
+        for (size_t l = 1; l < levels.size(); ++l) {
+            const Level &P = levels[l - 1];
+            Level &C = levels[l];
+            std::fill(C.colJ0.begin(), C.colJ0.end(), 1 << 30);
+            std::fill(C.colJ1.begin(), C.colJ1.end(), -1);
+            C.i0 = 1 << 30; C.i1 = -1;
+            for (int i = P.i0; i <= P.i1; ++i) {
+                if (P.colJ0[i] > P.colJ1[i]) continue;
+                const int I = ((i - 1) >> 1) + 1;
+                C.colJ0[I] = std::min(C.colJ0[I], ((P.colJ0[i] - 1) >> 1) + 1);
+                C.colJ1[I] = std::max(C.colJ1[I], ((P.colJ1[i] - 1) >> 1) + 1);
+                C.i0 = std::min(C.i0, I); C.i1 = std::max(C.i1, I);
+            }
+            for (int I = 0; I < C.nx; ++I) {
+                if (C.colJ0[I] > C.colJ1[I]) { C.colJ0[I] = 1; C.colJ1[I] = 0; }
+            }
+            if (C.i1 < 0) { C.i0 = 1; C.i1 = 0; }
+        }
     }
 
     // b = (target divergence) - (current divergence)
@@ -360,8 +412,11 @@ struct PressureSolver {
         const float *wB = L.wB.data();
         const float *inv = L.invDiag.data();
 
-        for (int i = 1; i < L.nx - 1; ++i) {
-            for (int j = 2 - ((i + color) & 1); j < ny - 1; j += 2) {
+        for (int i = L.i0; i <= L.i1; ++i) {
+            const int j0 = L.colJ0[i], j1 = L.colJ1[i];
+            int j = 2 - ((i + color) & 1);
+            if (j < j0) j += (j0 - j + 1) & ~1;         // first j >= j0 of this color
+            for (; j <= j1; j += 2) {
                 const int idx = i * ny + j;
                 const float s = b[idx]
                               + wR[idx]      * x[idx + ny]
@@ -382,10 +437,14 @@ struct PressureSolver {
     }
 
     // out = A * in
+    // Only the box is computed; the rest of the box's columns is zeroed, since dot products and
+    // vector updates run over those whole columns.
     static void ApplyA(const Level &L, const std::vector<float> &in, std::vector<float> &out) {
         const int ny = L.ny;
-        for (int i = 1; i < L.nx - 1; ++i) {
-            for (int j = 1; j < ny - 1; ++j) {
+        if (L.empty()) return;
+        std::fill(out.begin() + L.lo(), out.begin() + L.hi(), 0.f);
+        for (int i = L.i0; i <= L.i1; ++i) {
+            for (int j = L.colJ0[i]; j <= L.colJ1[i]; ++j) {
                 const int idx = i * ny + j;
                 out[idx] = L.diag[idx] * in[idx]
                          - L.wR[idx]      * in[idx + ny]
@@ -398,16 +457,21 @@ struct PressureSolver {
 
     static void ComputeResidual(Level &L) {
         ApplyA(L, L.x, L.r);
-        for (size_t c = 0; c < L.r.size(); ++c) L.r[c] = L.b[c] - L.r[c];
+        for (int i = L.i0; i <= L.i1; ++i) {
+            for (int j = L.colJ0[i]; j <= L.colJ1[i]; ++j) {
+                const int c = i * L.ny + j;
+                L.r[c] = L.b[c] - L.r[c];
+            }
+        }
     }
 
     // coarse.b = P^T fine.r  (sum over each 2x2 aggregate), coarse.x = 0
     static void Restrict(const Level &F, Level &C) {
         std::fill(C.b.begin(), C.b.end(), 0.f);
         std::fill(C.x.begin(), C.x.end(), 0.f);
-        for (int i = 1; i < F.nx - 1; ++i) {
+        for (int i = F.i0; i <= F.i1; ++i) {
             const int I = ((i - 1) >> 1) + 1;
-            for (int j = 1; j < F.ny - 1; ++j) {
+            for (int j = F.colJ0[i]; j <= F.colJ1[i]; ++j) {
                 const int J = ((j - 1) >> 1) + 1;
                 C.b[I * C.ny + J] += F.r[i * F.ny + j];
             }
@@ -422,9 +486,9 @@ struct PressureSolver {
     // back. It must stay below 2; at 2 the cycle can become indefinite and stop being a valid
     // CG preconditioner.
     static void ProlongateAdd(const Level &C, Level &F, float scale) {
-        for (int i = 1; i < F.nx - 1; ++i) {
+        for (int i = F.i0; i <= F.i1; ++i) {
             const int I = ((i - 1) >> 1) + 1;
-            for (int j = 1; j < F.ny - 1; ++j) {
+            for (int j = F.colJ0[i]; j <= F.colJ1[i]; ++j) {
                 const int fi = i * F.ny + j;
                 if (F.invDiag[fi] == 0.f) continue;
                 const int J = ((j - 1) >> 1) + 1;
@@ -458,9 +522,10 @@ struct PressureSolver {
 
     // ---- drivers ----------------------------------------------------------------------------
 
-    static double Dot(const std::vector<float> &a, const std::vector<float> &b) {
+    // over the index range [lo, hi): outside it both vectors are zero
+    static double Dot(const std::vector<float> &a, const std::vector<float> &b, int lo, int hi) {
         double s = 0.0;
-        for (size_t c = 0; c < a.size(); ++c) s += (double)a[c] * b[c];
+        for (int c = lo; c < hi; ++c) s += (double)a[c] * b[c];
         return s;
     }
 
@@ -479,13 +544,13 @@ struct PressureSolver {
         lastIterations = 0;
         lastRelativeResidual = 0.f;
 
-        const double bb = Dot(L.b, L.b);
+        const double bb = Dot(L.b, L.b, 0, (int)L.b.size());
         if (bb > 0.0) {
             for (int it = 0; it < numCycles; ++it) {
                 Cycle(0);
                 ComputeResidual(L);
                 lastIterations = it + 1;
-                lastRelativeResidual = float(std::sqrt(Dot(L.r, L.r) / bb));
+                lastRelativeResidual = float(std::sqrt(Dot(L.r, L.r, L.lo(), L.hi()) / bb));
                 if (lastRelativeResidual <= tolerance) break;
             }
         }
@@ -498,36 +563,39 @@ struct PressureSolver {
         lastIterations = 0;
         lastRelativeResidual = 0.f;
 
+        if (L.empty()) return;
+        const int lo = L.lo(), hi = L.hi();     // every CG vector is zero outside these columns
+
         std::copy(L.b.begin(), L.b.end(), cgR.begin());     // x = 0  =>  r = b
-        const double rr0 = Dot(cgR, cgR);
+        const double rr0 = Dot(cgR, cgR, lo, hi);
         if (rr0 <= 0.0) return;
 
         ApplyPreconditioner(cgR, cgZ);
         cgD = cgZ;
-        double sigma = Dot(cgR, cgZ);
+        double sigma = Dot(cgR, cgZ, lo, hi);
 
         for (int it = 0; it < numCGIters; ++it) {
             ApplyA(L, cgD, cgQ);
-            const double dq = Dot(cgD, cgQ);
+            const double dq = Dot(cgD, cgQ, lo, hi);
             if (!(dq > 0.0) || !(sigma > 0.0)) break;
 
             const float alpha = float(sigma / dq);
-            for (size_t c = 0; c < pressure.size(); ++c) {
+            for (int c = lo; c < hi; ++c) {
                 pressure[c] += alpha * cgD[c];
                 cgR[c]      -= alpha * cgQ[c];
             }
             ProjectNullSpace(cgR);
             lastIterations = it + 1;
 
-            const double rr = Dot(cgR, cgR);
+            const double rr = Dot(cgR, cgR, lo, hi);
             lastRelativeResidual = float(std::sqrt(rr / rr0));
             if (lastRelativeResidual <= std::max(tolerance, 1e-6f)) break;   // 1e-6: float noise floor
 
             ApplyPreconditioner(cgR, cgZ);
-            const double sigmaNew = Dot(cgR, cgZ);
+            const double sigmaNew = Dot(cgR, cgZ, lo, hi);
             const float beta = float(sigmaNew / sigma);
             sigma = sigmaNew;
-            for (size_t c = 0; c < cgD.size(); ++c) cgD[c] = cgZ[c] + beta * cgD[c];
+            for (int c = lo; c < hi; ++c) cgD[c] = cgZ[c] + beta * cgD[c];
         }
     }
 
