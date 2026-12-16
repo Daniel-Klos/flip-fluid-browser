@@ -127,7 +127,7 @@ public:
     int n;
     float radius;
     float invSpacing;
-    int32_t renderMode = 0;
+    int32_t renderMode = 1;
 
     float resetRate = 2.f;
     float diffusionRatio = 0.71f; // 0.75
