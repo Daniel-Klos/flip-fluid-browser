@@ -3,6 +3,7 @@ import type { SimModule } from "./simModule";
 import "./Controls.css";
 
 const RENDER_MODES = ["Diffusion", "Velocity", "Vorticity", "Temperature", "Pressure"];
+const RENDER_TYPES = ["Smoothed", "Particles"];   // index 0 = smooth shader surface, 1 = plain particle sprites
 const TEMPERATURE_MODE = 3;
 const OBJECTS = ["Drag", "Attract", "Repel", "Spawn Particles", "Delete Particles", "Draw", "Erase", "Zoom / drag"];
 
@@ -155,6 +156,7 @@ export default function Controls({ sim }: { sim: SimModule | null }) {
   const [stopped, setStopped] = useState(false);
   const [fire, setFire] = useState(false);
   const [mode, setMode] = useState(0);
+  const [renderType, setRenderType] = useState(0);
   const [object, setObject] = useState(0);
 
   const norm_g = 9.8 / 5500.0
@@ -170,6 +172,7 @@ export default function Controls({ sim }: { sim: SimModule | null }) {
     setGravY(sim._getGravityY() * norm_g);
     setBrush(sim._getBrushSize());
     setForce(sim._getForceStrength());
+    setRenderType(sim._getSmoothRendering() ? 0 : 1);
     /*const next: Record<number, number> = {};
     for (let id = 0; id < P_COUNT; id++) next[id] = sim._getRenderParam(id);
     setParams(next);*/
@@ -241,6 +244,15 @@ export default function Controls({ sim }: { sim: SimModule | null }) {
             onChange={(e) => { const m = Number(e.target.value); setMode(m); sim?._setRenderMode(m); blur(e); }}
           >
             {RENDER_MODES.map((name, i) => <option key={i} value={i}>{name}</option>)}
+          </select>
+        </div>
+        <div className="row">
+          <span className="row-label">Render Type</span>
+          <select
+            value={renderType} disabled={disabled}
+            onChange={(e) => { const t = Number(e.target.value); setRenderType(t); sim?._setSmoothRendering(t === 0 ? 1 : 0); blur(e); }}
+          >
+            {RENDER_TYPES.map((name, i) => <option key={i} value={i}>{name}</option>)}
           </select>
         </div>
         <SliderRow label="Vorticity" min={0} max={500} step={0.1} value={vorticity} disabled={disabled}

@@ -146,6 +146,15 @@ extern "C" {
     float getRadiusMul() { 
         return g_scene_handler->fluid_handler.fluid_renderer.getRadiusMul();
     }
+    // Render type: 1 = smoothed (shader surface), 0 = particles (plain sprites)
+    EMSCRIPTEN_KEEPALIVE
+    void setSmoothRendering(int on) {
+        g_scene_handler->fluid_handler.fluid_renderer.setSmoothRendering(on != 0);
+    }
+    EMSCRIPTEN_KEEPALIVE
+    int getSmoothRendering() {
+        return g_scene_handler->fluid_handler.fluid_renderer.getSmoothRendering() ? 1 : 0;
+    }
     // Generic accessors for every live render setting (ids = FluidRenderer::RenderParam).
     // One pair instead of ~30 near-identical exports; add a setting by extending the enum.
     EMSCRIPTEN_KEEPALIVE

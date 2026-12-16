@@ -14,16 +14,18 @@ public:
     // Live-tunable settings. Shader uniforms come first so that id < P_SHADER_COUNT means "uniform of the
     // same name in fluid_composite.fs". KEEP THIS ORDER IN SYNC with the P table in Controls.tsx.
     enum RenderParam {
-        P_THRESHOLD = 0,    // field value where the surface sits (~half of the interior field value)
+        P_THRESHOLD = 0,    // field value where the surface sits (lower = fatter fluid, lone droplets stay visible)
         P_EDGE_WIDTH,       // anti-aliasing band at the edge, in field texels (smaller = sharper)
-        P_NORMAL_SAMPLE,    // gradient step in texels (larger = less noisy bevel direction)
-        P_BEVEL_WIDTH,      // width of the raised rim, in texels
-        P_NORMAL_STRENGTH,  // rim steepness (0 = flat)
-        P_OUTLINE_WIDTH,    // dark outline width, in texels
-        P_OUTLINE_DARKEN,   // how dark the outline is
-        P_LIGHT_X, P_LIGHT_Y, P_LIGHT_Z,
-        P_SHADE_STRENGTH,   // how strongly the rim is lit/shadowed
-        P_SPEC_EXP, P_SPEC_STRENGTH,
+        P_NORMAL_SAMPLE,    // gradient step in texels (larger = smoother highlights)
+        P_SPEC_GRAD_MIN,    // highlight noise floor: gradients below this get no highlight (was bevelWidth)
+        P_SPEC_GRAD_MAX,    // gradient that gets the full highlight (was normalStrength)
+        P_EDGE_SMOOTH,      // extra smoothing radius for the surface edge only, in texels; 0 = off (was outlineWidth)
+        P_LUM_CONTRAST,     // darkens dark colors more than bright ones (color *= luminance^x); 0 = off (was outlineDarken)
+        P_LIGHT_X, P_LIGHT_Y,
+        P_TONE_MAP,         // 0 = colors as in particle mode, 1 = Shadertoy tanh tone mapping (was lightZ)
+        P_SHADE_STRENGTH,   // unused by the current shader (slot kept so ids don't shift)
+        P_SPEC_EXP,         // highlight tightness
+        P_SPEC_STRENGTH,    // highlight brightness
         P_BRIGHTNESS,
         P_SHADER_COUNT,
 
@@ -33,6 +35,15 @@ public:
         P_DIFFUSION_RATIO,  // diffusion mode: relative density below which foam appears
         P_BASE_R, P_BASE_G, P_BASE_B,
         P_FOAM_R, P_FOAM_G, P_FOAM_B,
+        P_REST_DENSITY,     // multiplier on the automatic rest density (1 = auto; lower = darker dense areas)
+        P_BLUR_RADIUS,      // Gaussian blur of the field before shading, sigma as a multiple of particle spacing (0 = off)
+        P_SMOOTH_LAMBDA,    // blob position = lerp(particle, weighted neighbor mean, lambda); 0 = off, 0.9 = Yu & Turk
+        P_SMOOTH_RADIUS,    // neighbor radius for that mean, as a multiple of the grid cell size
+        P_ANISO_STRENGTH,   // anisotropic blobs: 0 = circles (and skips the extra work), 1 = full Yu & Turk stretch
+        P_ANISO_RADIUS,     // neighbor radius for the covariance, as a multiple of the grid cell size
+        P_ANISO_MAX_RATIO,  // cap on long axis / short axis, so surface blobs don't become needles
+        P_ANISO_MIN_NEIGHBORS, // fewer neighbors than this (splashes, lone drops) -> plain circle
+        P_DROPLET_SIZE,     // a lone particle's field peak, as a multiple of threshold (~1.2 = small dot, 3 = big); 0 = off
         P_COUNT
     };
 
@@ -42,7 +53,14 @@ public:
     Image MakeBlobImage();
     RenderTexture2D MakeFieldTarget(int w, int h);
     void ResizeField(float scale);
+    void RecreateField();
+    float CalculateRestDensity() const;
     void UpdateTexelUniform();
+    void BlurField();
+    float WorldToFieldTexels() const;
+    float BlurSigmaTexels() const;
+    float LoneParticlePeak() const;
+    void UpdateBlobKernels();
 
     int GetNumMeshesFrom(int numParticles);
 
@@ -75,7 +93,7 @@ public:
 
     void GetParticleDebugColor(int particleIdx, int &r, int &g, int &b);
 
-    void writeColor(int vertexIdx, int r, int g, int b);
+    void writeColor(int vertexIdx, int r, int g, int b, unsigned char a = 255);
 
     void writeColors(int start, int end);
 
@@ -101,6 +119,8 @@ public:
     float getRadiusMul();
     void setRadiusMult(float set);
 
+    void setSmoothRendering(bool on);
+    bool getSmoothRendering() const;
 
 
     FluidState &fluid_attributes;
@@ -160,7 +180,7 @@ public:
     Texture2D blobTex = {0};
     Material blobMaterial = {0};
     Shader compositeShader = {0};
-    float fieldScale = 1.f; // 0.5
+    float fieldScale = 0.5f; // 0.5
     int texelLoc;
     float blobPower = 2.f;
     bool floatField = false;   // true if the field target is half-float (set by MakeFieldTarget)
@@ -169,5 +189,46 @@ public:
 
     unsigned char colorOverlap = 75;
     float radiusMul = 4.4f;
+
+    bool smoothRendering = true;    // true = shader surface, false = particle sprites
+    float particleRadius = 0.f;     // sprite radius, restored when smooth rendering is turned off
+    float restDensityMul = 1.f;
+    int restDensityLoc = -1;
+
+    // separable blur of the field: fieldRT -> blurRT (horizontal) -> fieldRT (vertical)
+    RenderTexture2D blurRT = {0};
+    Shader blurShader = {0};
+    int blurStepLoc = -1;
+    float blurRadius = 1.f;         // sigma as a multiple of the on-screen particle spacing (0-4); 0 skips the blur
+
+    // position smoothing (Yu & Turk step 7): blobs are drawn at a blend of each particle and its neighbors' mean,
+    // which pulls surface particles that stick out back into line. Smooth rendering mode only.
+    float smoothLambda = 0.9f;
+    float smoothRadiusMul = 1.f;
+    bool useSmoothedPositions = false;      // set per frame: writePositions reads smoothedPositions instead
+    std::vector<float> smoothedPositions;   // 2 floats per particle
+    std::vector<int> binStart;              // counting-sort neighbor grid, rebuilt every frame
+    std::vector<int> binParticles;
+    std::vector<int> binParticlesFill;      // scratch write cursor per bin
+
+    // anisotropic kernels (Yu & Turk steps 1-6): each blob is an ellipse shaped by its neighbors' spread.
+    // Flat along the surface, round inside, long along thin streams. Area is kept equal to the circle's.
+    float anisoStrength = 1.f;
+    float anisoRadiusMul = 1.5f;
+    float anisoMaxRatio = 4.f;
+    int anisoMinNeighbors = 4;
+    bool useAnisoKernels = true;            // set per frame: writePositions reads kernelAxes
+    std::vector<float> kernelAxes;          // 4 floats per particle: half-axis 1 (x, y), half-axis 2 (x, y)
+    std::vector<float> sortedPos;           // positions in bin order (cache-friendly neighbor loop)
+    std::vector<float> kernelAcc;           // per sorted slot: smoothing + covariance sums, neighbor count
+    int fieldScaleLoc = -1;
+
+    // droplet size: isolated particles (few neighbors) get a heavier blob, so a lone particle's field peak is
+    // dropletSize * threshold. Particles with plenty of neighbors keep weight 1, so the main surface is unchanged.
+    // The weight travels in the vertex alpha (8-bit), stored as weight / kMaxBlobWeight; fluid_splat.fs undoes that.
+    static constexpr float kMaxBlobWeight = 8.f;
+    float dropletSize = 1.2f;
+    Shader splatShader = {0};
+    std::vector<float> blobWeights;         // per particle, set by UpdateBlobKernels (1 = normal)
 
 };

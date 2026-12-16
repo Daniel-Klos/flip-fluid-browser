@@ -28,6 +28,8 @@ export type SimModule = {
   _getColorOverlap(): number;
   _setRadiusMul(v: number): void;
   _getRadiusMul(): number;
+  _setSmoothRendering(on: number): void;
+  _getSmoothRendering(): number;
   _setRenderParam(id: number, v: number): void;
   _getRenderParam(id: number): number;
 };

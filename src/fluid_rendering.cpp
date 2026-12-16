@@ -5,23 +5,30 @@
 #include <algorithm>
 #include <cmath>
 
-/*static const char *kShaderParamNames[FluidRenderer::P_SHADER_COUNT] = {
-    "threshold", "edgeWidth", "normalSample", "bevelWidth", "normalStrength",
-    "outlineWidth", "outlineDarken",
-    "lightX", "lightY", "lightZ",
-    "shadeStrength",
+// Names match the uniforms in fluid_composite.fs. Entries marked "unused" are from the old shader: their slots
+// stay so the ids in Controls.tsx don't shift. Their location is -1, so setting them does nothing.
+static const char *kShaderParamNames[FluidRenderer::P_SHADER_COUNT] = {
+    "threshold", "edgeWidth", "normalSample",
+    "specGradMin", "specGradMax",       // highlight noise floor / full-strength gradient
+    "edgeSmooth",                       // extra smoothing radius for the surface edge, in texels
+    "lumContrast",                      // darken dark colors by luminance (0 = off)
+    "lightX", "lightY",
+    "toneMap",                          // 0 = particle-mode colors, 1 = tanh (Shadertoy look)
+    "shadeStrength",                    // unused
     "specExp", "specStrength",
     "brightness"
 };
 
 static const float kShaderParamDefaults[FluidRenderer::P_SHADER_COUNT] = {
-    0.5f, 1.0f, 2.0f, 8.0f, 0.9f,
-    1.5f, 0.45f,
-    -0.6f, 0.55f, 0.58f,
-    1.0f,
-    30.0f, 0.5f,
+    0.06f, 1.0f, 2.0f,
+    0.02f, 0.08f,
+    8.f, 0.0f,
+    -0.6f, 0.55f,
+    0.f,
+    0.f,
+    3.5f, 5.0f,
     1.0f
-};*/
+};
 
 FluidRenderer::FluidRenderer(FluidState &fas): fluid_attributes(fas)
 {
@@ -48,7 +55,8 @@ FluidRenderer::FluidRenderer(FluidState &fas): fluid_attributes(fas)
 
     initializeColorMaps();
 
-    /*radius = fluid_attributes.radius * radiusMul;   // bigger sprites so blobs overlap and merge
+    // smooth (shader) rendering setup
+    particleRadius = radius;
 
     fieldRT = MakeFieldTarget((int)(GetScreenWidth() * fieldScale), (int)(GetScreenHeight() * fieldScale));
 
@@ -61,15 +69,52 @@ FluidRenderer::FluidRenderer(FluidState &fas): fluid_attributes(fas)
     blobMaterial = LoadMaterialDefault();
     blobMaterial.maps[MATERIAL_MAP_DIFFUSE].texture = blobTex;
     blobMaterial.maps[MATERIAL_MAP_DIFFUSE].color = Color{colorOverlap, colorOverlap, colorOverlap, colorOverlap};
-    
+
+    if (!FileExists("fluid_splat.fs")) {
+        TraceLog(LOG_ERROR, "FLUID: fluid_splat.fs does not exist");
+        throw std::runtime_error("fluid_splat.fs does not exist");
+    }
+    splatShader = LoadShader(0, "fluid_splat.fs");
+    if (splatShader.id == rlGetShaderIdDefault()) {
+        TraceLog(LOG_ERROR, "FLUID: fluid_splat.fs failed to compile (see the shader log above)");
+        throw std::runtime_error("fluid_splat.fs failed to compile (see the raylib log)");
+    }
+    {
+        const float ws = kMaxBlobWeight;
+        SetShaderValue(splatShader, GetShaderLocation(splatShader, "weightScale"), &ws, SHADER_UNIFORM_FLOAT);
+    }
+    blobMaterial.shader = splatShader;
+
+    // log before throwing: the web build has exceptions disabled, so the throw message itself is lost
+    if (!FileExists("fluid_composite.fs")) {
+        TraceLog(LOG_ERROR, "FLUID: fluid_composite.fs does not exist");
+        throw std::runtime_error("fluid_composite.fs does not exist");
+    }
     compositeShader = LoadShader(0, "fluid_composite.fs");   // default vertex shader
+    if (compositeShader.id == rlGetShaderIdDefault()) {      // raylib falls back to this when compilation fails
+        TraceLog(LOG_ERROR, "FLUID: fluid_composite.fs failed to compile (see the shader log above)");
+        throw std::runtime_error("fluid_composite.fs failed to compile (see the raylib log)");
+    }
+    if (!FileExists("fluid_blur.fs")) {
+        TraceLog(LOG_ERROR, "FLUID: fluid_blur.fs does not exist");
+        throw std::runtime_error("fluid_blur.fs does not exist");
+    }
+    blurShader = LoadShader(0, "fluid_blur.fs");
+    if (blurShader.id == rlGetShaderIdDefault()) {
+        TraceLog(LOG_ERROR, "FLUID: fluid_blur.fs failed to compile (see the shader log above)");
+        throw std::runtime_error("fluid_blur.fs failed to compile (see the raylib log)");
+    }
+    blurStepLoc = GetShaderLocation(blurShader, "blurStep");
+    blurRT = MakeFieldTarget(fieldRT.texture.width, fieldRT.texture.height);
+
     texelLoc = GetShaderLocation(compositeShader, "texel");
+    restDensityLoc = GetShaderLocation(compositeShader, "restDensity");
+    fieldScaleLoc = GetShaderLocation(compositeShader, "fieldScale");
     UpdateTexelUniform();
 
     for (int id = 0; id < P_SHADER_COUNT; ++id) {
         paramLoc[id] = GetShaderLocation(compositeShader, kShaderParamNames[id]);
-        params[id] = kShaderParamDefaults[id];
-        SetShaderValue(compositeShader, paramLoc[id], &params[id], SHADER_UNIFORM_FLOAT);
+        setParam(id, kShaderParamDefaults[id]);
     }
 
     // non-shader params mirror the member defaults
@@ -77,18 +122,32 @@ FluidRenderer::FluidRenderer(FluidState &fas): fluid_attributes(fas)
     params[P_BLOB_POWER]      = blobPower;
     params[P_RESET_RATE]      = resetRate;
     params[P_DIFFUSION_RATIO] = diffusionRatio;
+    params[P_REST_DENSITY]    = restDensityMul;
+    params[P_BLUR_RADIUS]     = blurRadius;
+    params[P_SMOOTH_LAMBDA]   = smoothLambda;
+    params[P_SMOOTH_RADIUS]   = smoothRadiusMul;
+    params[P_ANISO_STRENGTH]  = anisoStrength;
+    params[P_ANISO_RADIUS]    = anisoRadiusMul;
+    params[P_ANISO_MAX_RATIO] = anisoMaxRatio;
+    params[P_ANISO_MIN_NEIGHBORS] = (float)anisoMinNeighbors;
+    params[P_DROPLET_SIZE]    = dropletSize;
     for (int k = 0; k < 3; ++k) {
         params[P_BASE_R + k] = baseColor[k];
         params[P_FOAM_R + k] = foamColor[k];
-    }*/
+    }
+
+    setSmoothRendering(smoothRendering);
 }
 
 
 FluidRenderer::~FluidRenderer() {
     UnloadTexture(particleTexture);
-    //UnloadRenderTexture(fieldRT);
-    //UnloadTexture(blobTex);
-    //UnloadShader(compositeShader);
+    UnloadRenderTexture(fieldRT);
+    UnloadRenderTexture(blurRT);
+    UnloadTexture(blobTex);
+    UnloadShader(compositeShader);
+    UnloadShader(blurShader);
+    UnloadShader(splatShader);
 }
 
 
@@ -184,12 +243,26 @@ void FluidRenderer::writePosition(int vertexIdx, float left, float top, float ri
 
 
 void FluidRenderer::writePositions(int start, int end) {
+    const std::vector<float> &pos = useSmoothedPositions ? smoothedPositions : fluid_attributes.renderPositions;
     for (int i = start; i < end; ++i) {
         int quadIdx = i;
         int vertexIdx = quadIdx * 4;
 
-        float px = fluid_attributes.renderPositions[2 * i];
-        float py = fluid_attributes.renderPositions[2 * i + 1];
+        float px = pos[2 * i];
+        float py = pos[2 * i + 1];
+
+        if (useAnisoKernels) {
+            // rotated quad: center +- axis1 +- axis2. Corner order matches the axis-aligned case
+            // (TL, TR, BR, BL with axis1 = +x, axis2 = +y), so the circle texture maps to the ellipse.
+            const float ux = kernelAxes[4 * i],     uy = kernelAxes[4 * i + 1];
+            const float vx = kernelAxes[4 * i + 2], vy = kernelAxes[4 * i + 3];
+            float *v = &particleVertices[3 * vertexIdx];
+            v[0]  = px - ux + vx;  v[1]  = py - uy + vy;  v[2]  = 0.f;
+            v[3]  = px + ux + vx;  v[4]  = py + uy + vy;  v[5]  = 0.f;
+            v[6]  = px + ux - vx;  v[7]  = py + uy - vy;  v[8]  = 0.f;
+            v[9]  = px - ux - vx;  v[10] = py - uy - vy;  v[11] = 0.f;
+            continue;
+        }
 
         float left = px - radius;
         float right = px + radius;
@@ -256,7 +329,7 @@ void FluidRenderer::GetParticleDiffusionColor(int particleIdx, int &r, int &g, i
 void FluidRenderer::GetParticleVelocityColor(int particleIdx, int &r, int &g, int &b) {
     int vel = static_cast<int>((fluid_attributes.velocities[2 * particleIdx] * fluid_attributes.velocities[2 * particleIdx] + fluid_attributes.velocities[2 * particleIdx + 1] * fluid_attributes.velocities[2 * particleIdx + 1]) / 15000); // 15000
             
-    vel = clamp(vel, 0, velGradient.size()); 
+    vel = clamp(vel, 0, velGradient.size() - 1); 
             
     r = velGradient[vel][0];
     g = velGradient[vel][1];
@@ -271,7 +344,7 @@ void FluidRenderer::GetParticleVorticityColor(int particleIdx, int &r, int &g, i
 
     int vort = static_cast<int>(fluid_attributes.calcVorticity(cellX, cellY)); // * 5 for curl
 
-    vort = clamp(vort, 0, vortGradient.size());
+    vort = clamp(vort, 0, vortGradient.size() - 1);
 
     r = vortGradient[vort][0];
     g = vortGradient[vort][1];
@@ -330,12 +403,12 @@ void FluidRenderer::GetParticleDensityColor(int particleIdx, int &r, int &g, int
 }*/
 
 
-void FluidRenderer::writeColor(int vertexIdx, int r, int g, int b) {
+void FluidRenderer::writeColor(int vertexIdx, int r, int g, int b, unsigned char a) {
     for (int v = 0; v < 4; ++v) {
         particleColors[4 * (vertexIdx + v)] = r;
         particleColors[4 * (vertexIdx + v) + 1] = g;
         particleColors[4 * (vertexIdx + v) + 2] = b;
-        particleColors[4 * (vertexIdx + v) + 3] = 255;
+        particleColors[4 * (vertexIdx + v) + 3] = a;
     }
 }
 
@@ -370,7 +443,13 @@ void FluidRenderer::writeColors(int start, int end) {
                 break;*/
         }
 
-        writeColor(vertexIdx, r, g, b);
+        // smooth mode: alpha = blob weight / kMaxBlobWeight (decoded in fluid_splat.fs); sprites: opaque
+        unsigned char a = 255;
+        if (smoothRendering) {
+            const float w = i < (int)blobWeights.size() ? blobWeights[i] : 1.f;
+            a = (unsigned char)std::lround(std::min(std::max(w / kMaxBlobWeight, 0.f), 1.f) * 255.f);
+        }
+        writeColor(vertexIdx, r, g, b, a);
     }
 }
 
@@ -431,7 +510,29 @@ void FluidRenderer::DrawParticles() {
 
 
 
+// Field value inside calm fluid, so the shader knows what "normal" density looks like.
+// = (particles per unit area) * (integral of one blob), which is pi * R^2 / (power + 1) for (1 - r^2)^power.
+float FluidRenderer::CalculateRestDensity() const {
+    const float d0 = fluid_attributes.particleRestDensity;   // particles per cell; 0 until the sim has measured it
+    if (d0 <= 0.f) return restDensityMul;
+
+    const float blobArea = PI * radius * radius / (blobPower + 1.f);
+    const float strength = colorOverlap / 255.f;
+    return restDensityMul * strength * d0 * invSpacing * invSpacing * blobArea;
+}
+
+
+
 void FluidRenderer::DrawFluidSmooth() {
+    // follow window resizes
+    if (fieldRT.texture.width  != (int)(GetScreenWidth() * fieldScale) ||
+        fieldRT.texture.height != (int)(GetScreenHeight() * fieldScale)) {
+        RecreateField();
+    }
+
+    const float restDensity = std::max(CalculateRestDensity(), 1e-3f);
+    SetShaderValue(compositeShader, restDensityLoc, &restDensity, SHADER_UNIFORM_FLOAT);
+
     // same transform you already use, scaled to the smaller target
     Matrix m = MatrixMultiply(fluid_attributes.frame_context.transform,
                               MatrixScale(fieldScale, fieldScale, 1.f));
@@ -444,6 +545,8 @@ void FluidRenderer::DrawFluidSmooth() {
         EndBlendMode();
     EndTextureMode();
 
+    BlurField();
+
     BeginShaderMode(compositeShader);
         DrawTexturePro(fieldRT.texture,
                        {0, 0, (float)fieldRT.texture.width, -(float)fieldRT.texture.height},
@@ -454,9 +557,278 @@ void FluidRenderer::DrawFluidSmooth() {
 
 
 
+// Two-pass Gaussian blur of the accumulated field, in place: fieldRT -> blurRT (horizontal), blurRT -> fieldRT
+// (vertical). Smooths out the per-particle ripple in the summed blobs, which otherwise shows up as a scalloped
+// edge and a highlight on every particle. Both draws flip Y (negative source height), so the two flips cancel.
+float FluidRenderer::WorldToFieldTexels() const {
+    const Matrix &t = fluid_attributes.frame_context.transform;
+    return std::sqrt(t.m0 * t.m0 + t.m1 * t.m1) * fieldScale;
+}
+
+// Blur width follows the particle spacing as it appears in the field texture, so the lumps between
+// particles are removed at any zoom level or field resolution, without washing out larger waves.
+// Spacing = cell size / sqrt(particles per cell); before the sim has measured that, assume 2x2 per cell.
+// Returns 0 when the blur is off.
+float FluidRenderer::BlurSigmaTexels() const {
+    if (blurRadius <= 0.f) return 0.f;
+    const float d0 = fluid_attributes.particleRestDensity;
+    const float spacingWorld = fluid_attributes.cellSpacing / std::sqrt(d0 > 0.f ? d0 : 4.f);
+    const float sigma = std::min(blurRadius * spacingWorld * WorldToFieldTexels(), 12.f);   // taps get gappy beyond this
+    return sigma < 0.25f ? 0.f : sigma;
+}
+
+// Field value at the center of ONE isolated particle after the blur, relative to calm fluid (the units of
+// `threshold`). Blob kernel (1 - (r/R)^2)^power convolved with the Gaussian blur, evaluated at r = 0:
+//   peak = tint * integral_0^R k(r) * exp(-r^2 / 2 sigma^2) * r / sigma^2 dr
+float FluidRenderer::LoneParticlePeak() const {
+    const float tint = colorOverlap / 255.f;
+    const float R = radius * WorldToFieldTexels();
+    const float sigma = BlurSigmaTexels();
+    float atten = 1.f;
+    if (sigma > 0.f && R > 0.f) {
+        const int S = 64;
+        const float dr = R / S, inv2s2 = 0.5f / (sigma * sigma);
+        atten = 0.f;
+        for (int k = 0; k < S; ++k) {
+            const float r = (k + 0.5f) * dr;
+            const float q = r / R;
+            atten += std::pow(1.f - q * q, blobPower) * std::exp(-r * r * inv2s2) * r * dr;
+        }
+        atten /= sigma * sigma;
+    }
+    return tint * atten / std::max(CalculateRestDensity(), 1e-3f);
+}
+
+
+
+void FluidRenderer::BlurField() {
+    if (blurRadius <= 0.f) return;
+
+    const float w = (float)fieldRT.texture.width;
+    const float h = (float)fieldRT.texture.height;
+
+    const float sigma = BlurSigmaTexels();
+    if (sigma <= 0.f) return;
+    const float stepTexels = 0.5f * sigma;   // the shader's 9 taps cover +-2 sigma
+
+    auto pass = [&](RenderTexture2D &src, RenderTexture2D &dst, Vector2 step) {
+        BeginTextureMode(dst);
+            ClearBackground(BLANK);
+            rlSetBlendFactors(RL_ONE, RL_ZERO, RL_FUNC_ADD);   // overwrite: no blending of the field values
+            BeginBlendMode(BLEND_CUSTOM);
+                SetShaderValue(blurShader, blurStepLoc, &step, SHADER_UNIFORM_VEC2);
+                BeginShaderMode(blurShader);
+                    DrawTexturePro(src.texture, {0, 0, w, -h}, {0, 0, w, h}, {0, 0}, 0.f, WHITE);
+                EndShaderMode();
+            EndBlendMode();
+        EndTextureMode();
+    };
+
+    pass(fieldRT, blurRT, {stepTexels / w, 0.f});
+    pass(blurRT, fieldRT, {0.f, stepTexels / h});
+}
+
+
+
+// Blob kernels from Yu & Turk, "Reconstructing Surfaces of Particle-Based Fluids Using Anisotropic Kernels".
+// One neighbor pass computes both:
+//  * position smoothing:  mean_i = sum_j w_ij x_j / sum_j w_ij,  w = 1 - (d/h)^3,  x_i' = lerp(x_i, mean_i, lambda)
+//    (surface particles that stick out get pulled into line)
+//  * anisotropy: weighted covariance C_i of the neighbors around their mean. Its eigenvectors are the directions
+//    the neighbors spread along; the blob becomes an ellipse with those axes. At the surface the neighbors spread
+//    along it but not across, so the blob flattens into the surface and neighboring blobs merge into a smooth line.
+// Only the drawn blobs change; the simulation and renderPositions are untouched.
+void FluidRenderer::UpdateBlobKernels() {
+    const int N = fluid_attributes.num_particles;
+    const std::vector<float> &P = fluid_attributes.renderPositions;
+    smoothedPositions.resize(2 * N);
+    if (useAnisoKernels) kernelAxes.resize(4 * N);
+    if (N == 0) return;
+
+    const bool doSmooth = useSmoothedPositions;
+    const bool doAniso  = useAnisoKernels;
+    const float hs = std::max(smoothRadiusMul, 0.25f) * fluid_attributes.cellSpacing;   // smoothing radius
+    const float ha = std::max(anisoRadiusMul, 0.25f) * fluid_attributes.cellSpacing;    // covariance radius
+    const float invHs = 1.f / hs, invHa = 1.f / ha;
+    const float hs2 = hs * hs, ha2 = ha * ha;
+
+    // bins must hold every neighbor of either radius inside the 3x3 around a particle
+    const float h = std::max(doSmooth ? hs : 0.f, doAniso ? ha : 0.f);
+    const float invH = 1.f / h;
+    const float h2 = h * h;
+    const int bx = std::max(1, (int)std::ceil(fluid_attributes.frame_context.WIDTH * invH) + 1);
+    const int by = std::max(1, (int)std::ceil(fluid_attributes.frame_context.HEIGHT * invH) + 1);
+
+    auto binX = [&](float x) { return std::min(std::max((int)(x * invH), 0), bx - 1); };
+    auto binY = [&](float y) { return std::min(std::max((int)(y * invH), 0), by - 1); };
+
+    // counting sort of particles into bins of size h, so every neighbor within h is in the 3x3 bins around
+    binStart.assign(bx * by + 1, 0);
+    binParticles.resize(N);
+    for (int i = 0; i < N; ++i) binStart[binX(P[2 * i]) * by + binY(P[2 * i + 1]) + 1]++;
+    for (int b = 0; b < bx * by; ++b) binStart[b + 1] += binStart[b];
+    std::vector<int> &fill = binParticlesFill;
+    fill.assign(binStart.begin(), binStart.end() - 1);
+    for (int i = 0; i < N; ++i) binParticles[fill[binX(P[2 * i]) * by + binY(P[2 * i + 1])]++] = i;
+
+    // Positions copied into bin order, so the neighbor loop reads memory sequentially instead of jumping
+    // around the particle array. Everything below is indexed by sorted slot k; results go back via binParticles.
+    sortedPos.resize(2 * N);
+    for (int k = 0; k < N; ++k) {
+        const int i = binParticles[k];
+        sortedPos[2 * k] = P[2 * i];
+        sortedPos[2 * k + 1] = P[2 * i + 1];
+    }
+
+    // per-slot accumulators: smoothing (W, X, Y), covariance (W, X, Y, XX, XY, YY), neighbor count.
+    // Every particle starts with its own contribution: weight 1 at offset 0.
+    constexpr int A = 10;
+    kernelAcc.assign((size_t)A * N, 0.f);
+    for (int k = 0; k < N; ++k) { kernelAcc[A * k + 0] = 1.f; kernelAcc[A * k + 3] = 1.f; }
+
+    // Each pair is visited ONCE (half of the 3x3 bin neighborhood) and added to both particles:
+    // the weight is the same for both, first moments flip sign, second moments are identical.
+    auto pair = [&](int k1, int k2) {
+        const float dx = sortedPos[2 * k2] - sortedPos[2 * k1];
+        const float dy = sortedPos[2 * k2 + 1] - sortedPos[2 * k1 + 1];
+        const float d2 = dx * dx + dy * dy;
+        if (d2 >= h2) return;
+        const float d = std::sqrt(d2);
+        float *a1 = &kernelAcc[A * k1], *a2 = &kernelAcc[A * k2];
+
+        if (doSmooth && d2 < hs2) {
+            const float q = d * invHs;
+            const float w = 1.f - q * q * q;
+            a1[0] += w; a1[1] += w * dx; a1[2] += w * dy;
+            a2[0] += w; a2[1] -= w * dx; a2[2] -= w * dy;
+        }
+        if (doAniso && d2 < ha2) {
+            const float q = d * invHa;
+            const float w = 1.f - q * q * q;
+            const float wxx = w * dx * dx, wxy = w * dx * dy, wyy = w * dy * dy;
+            a1[3] += w; a1[4] += w * dx; a1[5] += w * dy; a1[6] += wxx; a1[7] += wxy; a1[8] += wyy; a1[9] += 1.f;
+            a2[3] += w; a2[4] -= w * dx; a2[5] -= w * dy; a2[6] += wxx; a2[7] += wxy; a2[8] += wyy; a2[9] += 1.f;
+        }
+    };
+
+    for (int x = 0; x < bx; ++x) {
+        for (int y = 0; y < by; ++y) {
+            const int b = x * by + y;
+            const int bBeg = binStart[b], bEnd = binStart[b + 1];
+            if (bBeg == bEnd) continue;
+
+            // pairs inside this bin
+            for (int k1 = bBeg; k1 < bEnd; ++k1)
+                for (int k2 = k1 + 1; k2 < bEnd; ++k2) pair(k1, k2);
+
+            // pairs with the 4 "forward" neighbor bins; the other 4 directions are covered from the other side
+            const int nbr[4][2] = {{0, 1}, {1, -1}, {1, 0}, {1, 1}};
+            for (const auto &o : nbr) {
+                const int nx = x + o[0], ny = y + o[1];
+                if (nx >= bx || ny < 0 || ny >= by) continue;
+                const int nb = nx * by + ny;
+                for (int k1 = bBeg; k1 < bEnd; ++k1)
+                    for (int k2 = binStart[nb]; k2 < binStart[nb + 1]; ++k2) pair(k1, k2);
+            }
+        }
+    }
+
+    const float lambda = std::min(std::max(smoothLambda, 0.f), 1.f);
+    const float maxRatio = std::max(anisoMaxRatio, 1.f);
+    const bool fullStrength = anisoStrength >= 1.f;
+    const float R = radius;   // blob radius in smooth mode; ellipse area stays pi * R^2
+
+    // ---- droplet size: blob weight from how crowded each particle is ----
+    // W = weighted neighbor sum (self = 1). W_full ~ half of what a particle inside calm fluid gets
+    // (d0 per cell * integral of w over the disc = d0 * 0.6 * pi * (h / cell)^2); at or above it, weight 1.
+    // A lone particle (W = 1) gets weight wLone, chosen so its blurred peak = dropletSize * threshold.
+    const bool doDroplet = dropletSize > 0.f;
+    blobWeights.resize(N);
+    float wLone = 1.f, wFull = 2.f;
+    if (doDroplet) {
+        const float d0 = fluid_attributes.particleRestDensity > 0.f ? fluid_attributes.particleRestDensity : 4.f;
+        const float hw = doAniso ? ha : hs;
+        const float hc = hw / fluid_attributes.cellSpacing;
+        wFull = std::max(0.5f * d0 * 0.6f * PI * hc * hc, 1.5f);
+        const float peak = LoneParticlePeak();
+        wLone = std::min(std::max(dropletSize * params[P_THRESHOLD] / std::max(peak, 1e-4f), 0.05f), kMaxBlobWeight);
+    }
+
+    for (int k = 0; k < N; ++k) {
+        const int i = binParticles[k];
+        const float xi = sortedPos[2 * k], yi = sortedPos[2 * k + 1];
+        const float *a = &kernelAcc[A * k];
+
+        if (doDroplet) {
+            const float W = doAniso ? a[3] : a[0];
+            float t = std::min(std::max((W - 1.f) / (wFull - 1.f), 0.f), 1.f);
+            t = t * t * (3.f - 2.f * t);
+            blobWeights[i] = wLone + (1.f - wLone) * t;
+        } else {
+            blobWeights[i] = 1.f;
+        }
+
+        // ---- position smoothing (a[0] >= 1: the particle itself) ----
+        if (doSmooth) {
+            smoothedPositions[2 * i]     = xi + lambda * (a[1] / a[0]);
+            smoothedPositions[2 * i + 1] = yi + lambda * (a[2] / a[0]);
+        } else {
+            smoothedPositions[2 * i]     = xi;
+            smoothedPositions[2 * i + 1] = yi;
+        }
+
+        if (!doAniso) continue;
+
+        // ---- anisotropic kernel ----
+        float ratio = 1.f;                 // long axis / short axis of the ellipse
+        float e1x = 1.f, e1y = 0.f;        // long-axis direction
+        if ((int)a[9] >= anisoMinNeighbors) {
+            // covariance about the weighted mean: C = E[d d^T] - E[d] E[d]^T
+            const float invW = 1.f / a[3];
+            const float mx = a[4] * invW, my = a[5] * invW;
+            const float cxx = a[6] * invW - mx * mx;
+            const float cxy = a[7] * invW - mx * my;
+            const float cyy = a[8] * invW - my * my;
+
+            // closed-form eigen decomposition of the symmetric 2x2 matrix
+            const float half = 0.5f * (cxx + cyy);
+            const float disc = std::sqrt(0.25f * (cxx - cyy) * (cxx - cyy) + cxy * cxy);
+            const float l1 = half + disc;                    // larger variance: along the spread
+            const float l2 = std::max(half - disc, 0.f);     // smaller variance: across it
+            if (l1 > 1e-12f) {
+                // eigenvector of l1 without trig: (C - l1 I) (l1 - cyy, cxy) = 0
+                float vx = l1 - cyy, vy = cxy;
+                const float len2 = vx * vx + vy * vy;
+                if (len2 > 1e-24f) {
+                    const float inv = 1.f / std::sqrt(len2);
+                    e1x = vx * inv; e1y = vy * inv;
+                }   // else: (nearly) isotropic and axis-aligned; keep (1, 0)
+                // axis lengths follow the standard deviations; capped so blobs don't become needles
+                const float sd1 = std::sqrt(l1);
+                const float sd2 = std::max(std::sqrt(l2), sd1 / maxRatio);
+                ratio = fullStrength ? sd1 / sd2 : std::pow(sd1 / sd2, anisoStrength);
+            }
+        }
+        // same area as the circle: a1 * a2 = R^2
+        const float s = std::sqrt(ratio);
+        const float a1 = R * s, a2 = R / s;
+        kernelAxes[4 * i]     =  a1 * e1x;
+        kernelAxes[4 * i + 1] =  a1 * e1y;
+        kernelAxes[4 * i + 2] = -a2 * e1y;   // perpendicular to e1, rotated +90 degrees
+        kernelAxes[4 * i + 3] =  a2 * e1x;
+    }
+}
+
+
+
 void FluidRenderer::render_fluid() {
     float alpha = CalculateInterpolation();
     InterpolatePositions(alpha);
+
+    useSmoothedPositions = smoothRendering && smoothLambda > 0.f;
+    useAnisoKernels      = smoothRendering && anisoStrength > 0.f;
+    if (useSmoothedPositions || useAnisoKernels) UpdateBlobKernels();
+    else blobWeights.assign(fluid_attributes.num_particles, 1.f);   // droplet size needs the neighbor pass
 
     UpdateParticlePositionsMulti(0, fluid_attributes.num_particles);
     UpdateParticleColorsMulti(0, fluid_attributes.num_particles);
@@ -465,8 +837,8 @@ void FluidRenderer::render_fluid() {
     particleMesh.UpdatePositionMeshBuffers(particleVertices);
     particleMesh.UpdateColorMeshBuffers(particleColors);
 
-    DrawParticles();
-    //DrawFluidSmooth();
+    if (smoothRendering) DrawFluidSmooth();
+    else                 DrawParticles();
 
     std::copy(begin(fluid_attributes.positions), end(fluid_attributes.positions), begin(fluid_attributes.renderPositions));
     //std::fill(begin(fluid_attributes.debug), end(fluid_attributes.debug), false);
@@ -547,17 +919,27 @@ RenderTexture2D FluidRenderer::MakeFieldTarget(int w, int h) {
 void FluidRenderer::UpdateTexelUniform() {
     Vector2 texel = {1.f / fieldRT.texture.width, 1.f / fieldRT.texture.height};
     SetShaderValue(compositeShader, texelLoc, &texel, SHADER_UNIFORM_VEC2);
+    // actual texels per screen pixel (the target size is rounded), so shader distances stay in screen pixels
+    const float scale = (float)fieldRT.texture.width / std::max(GetScreenWidth(), 1);
+    SetShaderValue(compositeShader, fieldScaleLoc, &scale, SHADER_UNIFORM_FLOAT);
 }
 
 // Recreates the field render target at a new resolution (scale of the screen size).
 void FluidRenderer::ResizeField(float scale) {
-    scale = clamp(scale, 0.1f, 1.f);
+    scale = std::min(std::max(scale, 0.1f), 1.f);
     params[P_FIELD_SCALE] = scale;
     if (scale == fieldScale) return;
     fieldScale = scale;
+    RecreateField();
+}
+
+void FluidRenderer::RecreateField() {
+    if (GetScreenWidth() <= 0 || GetScreenHeight() <= 0) return;   // minimized window
 
     UnloadRenderTexture(fieldRT);
+    UnloadRenderTexture(blurRT);
     fieldRT = MakeFieldTarget((int)(GetScreenWidth() * fieldScale), (int)(GetScreenHeight() * fieldScale));
+    blurRT  = MakeFieldTarget(fieldRT.texture.width, fieldRT.texture.height);
     UpdateTexelUniform();   // texel size depends on the target size
 }
 
@@ -566,14 +948,14 @@ void FluidRenderer::setParam(int id, float v) {
     params[id] = v;
 
     if (id < P_SHADER_COUNT) {
-        SetShaderValue(compositeShader, paramLoc[id], &v, SHADER_UNIFORM_FLOAT);
+        if (paramLoc[id] >= 0) SetShaderValue(compositeShader, paramLoc[id], &v, SHADER_UNIFORM_FLOAT);
         return;
     }
 
     switch (id) {
         case P_FIELD_SCALE:     ResizeField(v); break;
         case P_BLOB_POWER:
-            blobPower = clamp(v, 0.5f, 8.f);
+            blobPower = std::min(std::max(v, 0.5f), 8.f);
             params[id] = blobPower;
             RegenerateBlobTexture();
             break;
@@ -581,6 +963,39 @@ void FluidRenderer::setParam(int id, float v) {
         case P_DIFFUSION_RATIO: diffusionRatio = v; break;
         case P_BASE_R: case P_BASE_G: case P_BASE_B: baseColor[id - P_BASE_R] = v; break;
         case P_FOAM_R: case P_FOAM_G: case P_FOAM_B: foamColor[id - P_FOAM_R] = v; break;
+        case P_REST_DENSITY:    restDensityMul = v; break;
+        case P_BLUR_RADIUS:
+            blurRadius = std::min(std::max(v, 0.f), 4.f);
+            params[id] = blurRadius;
+            break;
+        case P_SMOOTH_LAMBDA:
+            smoothLambda = std::min(std::max(v, 0.f), 1.f);
+            params[id] = smoothLambda;
+            break;
+        case P_SMOOTH_RADIUS:
+            smoothRadiusMul = std::min(std::max(v, 0.25f), 3.f);
+            params[id] = smoothRadiusMul;
+            break;
+        case P_ANISO_STRENGTH:
+            anisoStrength = std::min(std::max(v, 0.f), 1.f);
+            params[id] = anisoStrength;
+            break;
+        case P_ANISO_RADIUS:
+            anisoRadiusMul = std::min(std::max(v, 0.25f), 3.f);
+            params[id] = anisoRadiusMul;
+            break;
+        case P_ANISO_MAX_RATIO:
+            anisoMaxRatio = std::min(std::max(v, 1.f), 10.f);
+            params[id] = anisoMaxRatio;
+            break;
+        case P_ANISO_MIN_NEIGHBORS:
+            anisoMinNeighbors = (int)std::lround(std::min(std::max(v, 0.f), 30.f));
+            params[id] = (float)anisoMinNeighbors;
+            break;
+        case P_DROPLET_SIZE:
+            dropletSize = std::min(std::max(v, 0.f), 10.f);
+            params[id] = dropletSize;
+            break;
         default: break;
     }
 }
@@ -594,8 +1009,19 @@ float FluidRenderer::getRadiusMul() {
     return radiusMul;
 }
 
+// Blob size for smooth rendering, as a multiple of the simulation radius.
 void FluidRenderer::setRadiusMult(float set) {
-    radius = radius / radiusMul;
     radiusMul = set;
-    radius = radius * radiusMul;
+    if (smoothRendering) radius = fluid_attributes.radius * radiusMul;
+}
+
+// Switches between the shader surface (true) and plain particle sprites (false).
+// Blobs must be much bigger than sprites to overlap and merge, so each mode has its own radius.
+void FluidRenderer::setSmoothRendering(bool on) {
+    smoothRendering = on;
+    radius = on ? fluid_attributes.radius * radiusMul : particleRadius;
+}
+
+bool FluidRenderer::getSmoothRendering() const {
+    return smoothRendering;
 }

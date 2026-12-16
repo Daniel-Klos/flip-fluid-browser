@@ -13,6 +13,9 @@ emcc -o frontend/public/sim.js src/main.cpp src/obstacle_rendering.cpp src/fluid
   --preload-file white_circle.png ^
   --preload-file white_square_black_edges.png ^
   --preload-file gray_square.png ^
+  --preload-file src/fluid_composite_web.fs@fluid_composite.fs ^
+  --preload-file src/fluid_blur_web.fs@fluid_blur.fs ^
+  --preload-file src/fluid_splat_web.fs@fluid_splat.fs ^
   C:/raylib/raylib/src/web/libraylib.a ^
   -DPLATFORM_WEB ^
   -s MODULARIZE=1 ^
