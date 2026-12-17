@@ -784,7 +784,6 @@ void FluidRenderer::UpdateBlobKernels() {
     if (skipInterior) BuildNearAirMask(interiorMargin + 1);
     const int gnx = fluid_attributes.numX, gny = fluid_attributes.numY;
     const float invSpacing = fluid_attributes.invSpacing;
-    int numFull = 0;
 
     for (int cx = 0; cx < bx; ++cx) {
         for (int cy = 0; cy < by; ++cy) {
@@ -820,7 +819,6 @@ void FluidRenderer::UpdateBlobKernels() {
                         continue;
                     }
                 }
-                ++numFull;
 
                 const NeighborSums a = GatherNeighbors(X, Y, rB, rE, nr, xi, yi, invHs, invHa, hs2, ha2);
 
@@ -885,12 +883,18 @@ void FluidRenderer::UpdateBlobKernels() {
             }
         }
     }
-    g_frameTimer.fullParticleFraction = (double)numFull / N;
 }
 
 
 
+static const FrameTimer::Id T_FLUID_RENDER = g_frameTimer.Create("Fluid Rendering", FrameTimer::FRAME, 20, "other");
+static const FrameTimer::Id T_NEIGHBORS    = g_frameTimer.Create("neighbor pass",   T_FLUID_RENDER,    10);
+static const FrameTimer::Id T_VERTS        = g_frameTimer.Create("verts + colors",  T_FLUID_RENDER,    20);
+static const FrameTimer::Id T_UPLOAD       = g_frameTimer.Create("buffer upload",   T_FLUID_RENDER,    30);
+static const FrameTimer::Id T_FLUID_DRAW   = g_frameTimer.Create("fluid draw",      T_FLUID_RENDER,    40);
+
 void FluidRenderer::render_fluid() {
+    FrameTimer::Scope renderScope(g_frameTimer, T_FLUID_RENDER);
     float alpha = CalculateInterpolation();
     InterpolatePositions(alpha);
 
@@ -899,19 +903,19 @@ void FluidRenderer::render_fluid() {
     useSmoothedPositions = smoothRendering && smoothLambda > 0.f;
     useAnisoKernels      = smoothRendering && anisoStrength > 0.f;
     {
-        FrameTimer::Scope t(timer, FrameTimer::NEIGHBORS);
+        FrameTimer::Scope t(timer, T_NEIGHBORS);
         if (useSmoothedPositions || useAnisoKernels) UpdateBlobKernels();
         else blobWeights.assign(fluid_attributes.num_particles, 1.f);   // droplet size needs the neighbor pass
     }
 
     {
-        FrameTimer::Scope t(timer, FrameTimer::VERTS);
+        FrameTimer::Scope t(timer, T_VERTS);
         UpdateParticlePositionsMulti(0, fluid_attributes.num_particles);
         UpdateParticleColorsMulti(0, fluid_attributes.num_particles);
     }
 
     {
-        FrameTimer::Scope t(timer, FrameTimer::UPLOAD);
+        FrameTimer::Scope t(timer, T_UPLOAD);
         particleMesh.UpdatePositionMeshBuffers(particleVertices);
         particleMesh.UpdateColorMeshBuffers(particleColors);
     }
@@ -919,7 +923,7 @@ void FluidRenderer::render_fluid() {
     // GPU timing: drain earlier work first (untimed), so the timed sync below waits only for the fluid draw
     if (timer.gpuTiming) FrameTimer::GpuSync();
     {
-        FrameTimer::Scope t(timer, FrameTimer::FLUID_DRAW);
+        FrameTimer::Scope t(timer, T_FLUID_DRAW);
         if (smoothRendering) DrawFluidSmooth();
         else                 DrawParticles();
         if (timer.gpuTiming) FrameTimer::GpuSync();

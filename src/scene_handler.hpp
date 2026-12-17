@@ -121,7 +121,7 @@ struct SceneHandler {
         if (!fluid_attributes.stop || fluid_attributes.step) { 
             std::copy(begin(fluid_attributes.positions), end(fluid_attributes.positions), begin(fluid_attributes.renderPositions));
             {
-                FrameTimer::Scope t(g_frameTimer, FrameTimer::SIM);
+                FrameTimer::Scope t(g_frameTimer, T_SIM);
                 fluid_handler.UpdateEnvironment();
             }
             fluid_attributes.step = false;

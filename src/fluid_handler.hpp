@@ -15,6 +15,14 @@
 #include "scene_renderer.hpp"
 #include "surface_tension.hpp"
 #include "utils.hpp"
+#include "frame_timer.hpp"
+
+//                                                            label                            parent   order  remainder row
+inline const FrameTimer::Id T_SIM               = g_frameTimer.Create("simulation",                    FrameTimer::FRAME, 10, "other");
+inline const FrameTimer::Id T_PARTICLE_COLLIDE  = g_frameTimer.Create("Particle Collision Solving",    T_SIM, 10);
+inline const FrameTimer::Id T_ENV_COLLIDE       = g_frameTimer.Create("Environment Collision Solving", T_SIM, 20);
+inline const FrameTimer::Id T_SURFACE_TENSION   = g_frameTimer.Create("Surface Tension",               T_SIM, 30);
+inline const FrameTimer::Id T_PRESSURE          = g_frameTimer.Create("Pressure Solver",               T_SIM, 40);
 
 class FluidHandler {
     float moveDist;
@@ -88,8 +96,8 @@ public:
     void UpdateEnvironment() {
         Advect();
 
-        SolveCollisions();
-        fas.CollideSurfaces();
+        { FrameTimer::Scope t(g_frameTimer, T_PARTICLE_COLLIDE); SolveCollisions(); }
+        { FrameTimer::Scope t(g_frameTimer, T_ENV_COLLIDE);      fas.CollideSurfaces(); }
         MarkAirAndFluidCells();
         // If there's ever a bug where the fluid looks like its popping/unstable, its probably because rest density is not set correctly here
         density_solver.ComputeGridDensityOnly();
@@ -106,9 +114,9 @@ public:
 
         ApplyBodyForces();
 
-        surface_tension.Apply();
-        
-        pressure_solver.SolvePressure();
+        { FrameTimer::Scope t(g_frameTimer, T_SURFACE_TENSION); surface_tension.Apply(); }
+
+        { FrameTimer::Scope t(g_frameTimer, T_PRESSURE);        pressure_solver.SolvePressure(); }
 
         transfer_grid.TransferToParticles();
     }
