@@ -127,7 +127,6 @@ For a production build, run `npm run build`. The output goes to `frontend/dist/`
 | ----------------- | -------------------------------------------------------- |
 | Left/right mouse  | Use the tool selected under **Pointer Action**           |
 | `T`               | Toggle the frame timing overlay                          |
-| `G`               | Toggle GPU timing (slows the frame down while it's on)   |
 
 The control panel also has:
 
