@@ -1,7 +1,7 @@
 #pragma once
 #include "simulation_state.hpp"
-#include "obstacle_rendering.hpp"
-#include "utils.hpp"
+#include "../rendering/obstacle_rendering.hpp"
+#include "../util/utils.hpp"
 
 struct ObstacleHandler {
     FluidState &fas;

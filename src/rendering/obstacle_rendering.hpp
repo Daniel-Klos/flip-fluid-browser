@@ -5,7 +5,7 @@
 #include <raylib.h>
 #include <raymath.h>
 
-#include "simulation_state.hpp"
+#include "../simulation/simulation_state.hpp"
 #include "multi_mesh_renderer.hpp"
 
 struct SceneRenderer;

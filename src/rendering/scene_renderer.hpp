@@ -1,5 +1,5 @@
 #pragma once
-#include "simulation_state.hpp"
+#include "../simulation/simulation_state.hpp"
 #include "fluid_rendering.hpp"
 #include "obstacle_rendering.hpp"
 

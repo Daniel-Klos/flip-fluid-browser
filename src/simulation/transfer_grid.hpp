@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #include "simulation_state.hpp"
-#include "utils.hpp"
+#include "../util/utils.hpp"
 #include "collision_grid.hpp"
 
 class TransferGrid {

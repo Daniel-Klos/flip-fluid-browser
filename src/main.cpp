@@ -3,7 +3,7 @@
 #include <emscripten.h>
 #include <emscripten/html5.h>
 
-#include "scene_handler.hpp"
+#include "core/scene_handler.hpp"
 
 static SceneHandler* g_scene_handler = nullptr;
 

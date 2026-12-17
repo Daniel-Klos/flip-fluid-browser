@@ -6,7 +6,7 @@
 #include <raymath.h>
 
 #include "multi_mesh_renderer.hpp"
-#include "simulation_state.hpp"
+#include "../simulation/simulation_state.hpp"
 
 struct FluidRenderer{
 public:

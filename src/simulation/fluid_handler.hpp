@@ -11,11 +11,11 @@
 #include "pressure_solver.hpp"
 #include "density_projection.hpp"
 #include "transfer_grid.hpp"
-#include "fluid_rendering.hpp"
-#include "scene_renderer.hpp"
+#include "../rendering/fluid_rendering.hpp"
+#include "../rendering/scene_renderer.hpp"
 #include "surface_tension.hpp"
-#include "utils.hpp"
-#include "frame_timer.hpp"
+#include "../util/utils.hpp"
+#include "../util/frame_timer.hpp"
 
 //                                                            label                            parent   order  remainder row
 inline const FrameTimer::Id T_SIM               = g_frameTimer.Create("simulation",                    FrameTimer::FRAME, 10, "other");

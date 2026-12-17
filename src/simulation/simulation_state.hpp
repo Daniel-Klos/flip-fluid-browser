@@ -4,8 +4,8 @@
 #include <cmath>
 
 #include "collision_grid.hpp"
-#include "frame_context.hpp"
-#include "utils.hpp"
+#include "../core/frame_context.hpp"
+#include "../util/utils.hpp"
 
 #include <iostream>
 

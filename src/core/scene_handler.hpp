@@ -2,11 +2,11 @@
 #include <sstream>
 #include <iomanip>
 #include <unordered_map>
-#include "simulation_state.hpp"
-#include "fluid_handler.hpp"
-#include "obstacle_handler.hpp"
-#include "scene_renderer.hpp"
-#include "frame_timer.hpp"
+#include "../simulation/simulation_state.hpp"
+#include "../simulation/fluid_handler.hpp"
+#include "../simulation/obstacle_handler.hpp"
+#include "../rendering/scene_renderer.hpp"
+#include "../util/frame_timer.hpp"
 
 #include <rlgl.h>
 

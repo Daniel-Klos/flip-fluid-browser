@@ -1,4 +1,4 @@
-emcc -o frontend/public/sim.js src/main.cpp src/obstacle_rendering.cpp src/fluid_rendering.cpp ^
+emcc -o frontend/public/sim.js src/main.cpp src/rendering/obstacle_rendering.cpp src/rendering/fluid_rendering.cpp ^
   -Wall -std=c++20 -D_DEFAULT_SOURCE -Wno-missing-braces -Wunused-result ^
   -O3 -ffast-math -g0 ^
   -I. -I C:/raylib/raylib/src -I C:/raylib/raylib/src/external ^
@@ -10,12 +10,12 @@ emcc -o frontend/public/sim.js src/main.cpp src/obstacle_rendering.cpp src/fluid
   -s WASM_BIGINT=1 ^
   -msimd128 ^
   -mbulk-memory ^
-  --preload-file white_circle.png ^
-  --preload-file white_square_black_edges.png ^
-  --preload-file gray_square.png ^
-  --preload-file src/fluid_composite_web.fs@fluid_composite.fs ^
-  --preload-file src/fluid_blur_web.fs@fluid_blur.fs ^
-  --preload-file src/fluid_splat_web.fs@fluid_splat.fs ^
+  --preload-file src/assets/white_circle.png@white_circle.png ^
+  --preload-file src/assets/white_square_black_edges.png@white_square_black_edges.png ^
+  --preload-file src/assets/gray_square.png@gray_square.png ^
+  --preload-file src/rendering/shaders/fluid_composite_web.fs@fluid_composite.fs ^
+  --preload-file src/rendering/shaders/fluid_blur_web.fs@fluid_blur.fs ^
+  --preload-file src/rendering/shaders/fluid_splat_web.fs@fluid_splat.fs ^
   C:/raylib/raylib/src/web/libraylib.a ^
   -DPLATFORM_WEB ^
   -s MODULARIZE=1 ^
