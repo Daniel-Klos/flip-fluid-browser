@@ -162,11 +162,10 @@ The pressure solver method is set in `PressureSolver::method` in
 
 ## Adding a control
 
-1. Add an `EMSCRIPTEN_KEEPALIVE` getter and setter inside the `extern "C"` block in `src/main.cpp`.
-2. Declare it in `frontend/src/simModule.ts`, with a leading underscore (for example,
+1. Add an `EMSCRIPTEN_KEEPALIVE` getter and setter inside the `extern "C"` block in `src/main.cpp`. This is a change to the C++ code so you will need to run build.bat after this as well.
+2. Declare the method in `frontend/src/simModule.ts`, with a leading underscore (for example,
    `_setMyValue`).
 3. Add a slider for it in `frontend/src/Controls.tsx`.
-4. Run `build.bat` again.
 
 Rendering parameters work differently: they go through `setRenderParam(id, value)`. The order of
 `FluidRenderer::RenderParam` in `fluid_rendering.hpp` must match the `P` table in `Controls.tsx`.
