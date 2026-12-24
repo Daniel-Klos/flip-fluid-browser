@@ -4,6 +4,8 @@ An interactive 2D fluid simulation that runs in the browser. The solver is writt
 [raylib](https://www.raylib.com/), compiled to WebAssembly with Emscripten, and hosted in a small
 React + Vite page that provides live controls.
 
+Browser version is available at https://daniel-klos.github.io/flip-fluid-browser/
+
 You can push the fluid around, draw walls, spawn or delete particles, and change physical and
 rendering parameters while it runs.
 
