@@ -30,7 +30,7 @@ rendering parameters while it runs.
   walls, and zoom/pan.
 - **Smooth surface rendering**: particles are splatted into a density field, blurred, and shaded
   with a bevel, lighting, an outline and foam. A plain particle-sprite view is also available.
-- **Debug views**: colour by diffusion, velocity, vorticity, temperature or pressure.
+- **Render modes**: colour by diffusion, velocity, vorticity, temperature or pressure.
 - **Frame timing overlay** with optional GPU timing.
 
 ## Backlog
