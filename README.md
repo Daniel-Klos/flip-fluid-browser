@@ -11,13 +11,10 @@ rendering parameters while it runs.
 
 <p align="center">
   <img src="docs/smoothed.png" alt="Fluid rendered as a smooth shaded surface, coloured by diffusion, flowing around hand-drawn walls" width="800">
-  <br>
-  <em>Smoothed rendering: particles are splatted into a density field and shaded as one surface.</em>
 </p>
 
 <p align="center">
   <img src="docs/particles.png" alt="The same scene drawn as individual particles, coloured by diffusion, showing vortices in the fluid" width="800">
-  <br>
 </p>
 
 ## Features
