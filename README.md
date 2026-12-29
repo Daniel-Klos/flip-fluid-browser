@@ -18,7 +18,6 @@ rendering parameters while it runs.
 <p align="center">
   <img src="docs/particles.png" alt="The same scene drawn as individual particles, coloured by diffusion, showing vortices in the fluid" width="800">
   <br>
-  <em>Particle rendering: the same scene drawn as individual particles, with vortices visible in the colouring.</em>
 </p>
 
 ## Features
