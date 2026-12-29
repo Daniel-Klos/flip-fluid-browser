@@ -19,11 +19,10 @@ rendering parameters while it runs.
 
 ## Features
 
-- **PIC / FLIP / APIC hybrid** particle-in-cell solver on a staggered (MAC) grid, with adjustable
+- **PIC / FLIP / APIC hybrid** particle-in-cell solver, with adjustable
   FLIP and APIC blend ratios.
 - **Pressure projection** with a multigrid-preconditioned conjugate gradient solver (default).
-  Plain multigrid W-cycles and red/black SOR are also available.
-- **Density correction**, so particles don't clump or drift apart over time.
+  Plain multigrid W-cycles and red/black SOR are also available in the code by simply swapping enums/flags.
 - **Particle–particle collisions** through a spatial hash grid.
 - **Vorticity confinement** and **surface tension**.
 - **Temperature and fire mode**: heated particles become buoyant.
@@ -33,6 +32,10 @@ rendering parameters while it runs.
   with a bevel, lighting, an outline and foam. A plain particle-sprite view is also available.
 - **Debug views**: colour by diffusion, velocity, vorticity, temperature or pressure.
 - **Frame timing overlay** with optional GPU timing.
+
+## Backlog
+
+- **Density correction**, alternative method to particle-particle collision so that particles don't drift.
 
 ## Project layout
 
@@ -136,24 +139,22 @@ The control panel also has:
   liveliness (the FLIP ratio) and gravity X/Y.
 - **Render Mode** (diffusion, velocity, vorticity, temperature or pressure) and **Render Type**
   (smoothed or particles).
-- **Rendering sliders** for the smooth-surface shader: field resolution, threshold, bevel,
-  lighting, outline, and water and foam colours.
 
 ## Configuration
 
 Starting values are set in `main()` in [src/main.cpp](src/main.cpp):
 
-| Setting             | Default | Meaning                                                  |
-| ------------------- | ------- | -------------------------------------------------------- |
-| `WIDTH`, `HEIGHT`   | 2400 × 1300 | Simulation size in pixels                            |
-| `gridNumX`          | 258     | Horizontal grid cells; must be a power of 2, plus 2      |
-| `numParticles`      | 30000   | Starting particle count                                  |
-| `gravityY`          | 5500    | Downward gravity                                         |
-| `flipRatio`         | 0.3     | PIC/FLIP blend (0 = PIC, 1 = FLIP)                       |
-| `apicRatio`         | 1.0     | APIC blend                                               |
-| `vorticityStrength` | 30      | Vorticity confinement strength                           |
-| `surfTenStrength`   | 10      | Surface tension strength                                 |
-| `maxFps`            | 120     | Target frame rate and simulation time step               |
+| Setting             | Default | Meaning                                                                |
+| ------------------- | ------- | ---------------------------------------------------------------------- |
+| `WIDTH`, `HEIGHT`   | 2400 × 1300 | Simulation size in pixels                                          |
+| `gridNumX`          | 258     | Horizontal grid cells; must be a power of 2, plus 2 for the walls      |
+| `numParticles`      | 30000   | Starting particle count                                                |
+| `gravityY`          | 5500    | Downward gravity                                                       |
+| `flipRatio`         | 0.3     | PIC/FLIP blend (0 = PIC, 1 = FLIP)                                     |
+| `apicRatio`         | 1.0     | APIC blend                                                             |
+| `vorticityStrength` | 30      | Vorticity confinement strength                                         |
+| `surfTenStrength`   | 10      | Surface tension strength                                               |
+| `maxFps`            | 120     | Target frame rate and simulation time step                             |
 
 The pressure solver method is set in `PressureSolver::method` in
 [src/simulation/pressure_solver.hpp](src/simulation/pressure_solver.hpp).
